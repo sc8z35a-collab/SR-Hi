@@ -27,11 +27,11 @@ export function wall(kit,material,{axis,at,from,to,y1=0,y2,thick=.2,gaps=[],worl
   piece(a,to,y1,y2);
 }
 
-export function buildQuarters(kit,group){
-  shellAndHall(kit,group);
-  washitsu(kit,group);
-  yoshitsu(kit,group);
-  meeting(kit,group);
+export async function buildQuarters(kit,group,slice=async()=>{}){
+  shellAndHall(kit,group);await slice();
+  washitsu(kit,group);await slice();
+  yoshitsu(kit,group);await slice();
+  meeting(kit,group);await slice();
 }
 
 const DOOR_W=1.2,DOOR_H=2.1;

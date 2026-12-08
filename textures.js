@@ -6,7 +6,9 @@ import * as THREE from './vendor/three.module.js';
 const BASE='./textures/';
 const loader=new THREE.TextureLoader();
 const files=new Map();
+const closedSources=new WeakSet();
 let manifest=null;
+let defaultAnisotropy=1;
 
 // Decode images off the main thread where the browser can (the same rule three.js's GLTFLoader
 // uses): an <img> is decoded on the main thread when it is first drawn, which stalls that frame.
@@ -14,11 +16,57 @@ const agent=typeof navigator==='object'?navigator.userAgent:'';
 const safari=/^((?!chrome|android).)*safari/i.test(agent)?Number(agent.match(/Version\/(\d+)/)?.[1]??0):Infinity;
 const firefox=/firefox/i.test(agent)?Number(agent.match(/Firefox\/(\d+)/)?.[1]??0):Infinity;
 const useBitmaps=typeof createImageBitmap==='function'&&safari>=17&&firefox>=98;
-async function fetchTexture(url){
-  if(!useBitmaps)return loader.loadAsync(url);
+
+export function textureProfile(quality='balanced'){
+  if(quality==='light')return {albedoSize:256,normalSize:0,includeNormals:false};
+  if(quality==='high')return {albedoSize:512,normalSize:512,includeNormals:true};
+  return {albedoSize:384,normalSize:256,includeNormals:true};
+}
+
+export function setTextureAnisotropy(value){
+  defaultAnisotropy=Math.max(1,value||1);
+}
+
+/**
+ * Clone a Texture wrapper (e.g. for per-material repeat/offset) WITHOUT incrementing
+ * `source.version`, so already-uploaded textures share the exact same GPU texture without
+ * re-uploading or touching a closed ImageBitmap.
+ */
+export function cloneTexture(src){
+  const sourceVersion=src.source.version;
+  const copy=src.clone();
+  copy.source.version=sourceVersion;
+  copy.userData.cloned=true;
+  return copy;
+}
+
+async function decodeBitmap(url,maxSize){
   const response=await fetch(url);
   if(!response.ok)throw new Error(url+': '+response.status);
-  const bitmap=await createImageBitmap(await response.blob(),{imageOrientation:'flipY',premultiplyAlpha:'none',colorSpaceConversion:'none'});
+  const blob=await response.blob();
+  const opts={imageOrientation:'flipY',premultiplyAlpha:'none',colorSpaceConversion:'none'};
+  // All textures in textures/ are >= 512px square, so downscaling directly to <= 384px during
+  // initial decode avoids ever allocating a full-size intermediate bitmap.
+  if(maxSize&&maxSize<=384){
+    return createImageBitmap(blob,{...opts,resizeWidth:maxSize,resizeHeight:maxSize,resizeQuality:'medium'});
+  }
+  let bitmap=await createImageBitmap(blob,opts);
+  if(maxSize&&(bitmap.width>maxSize||bitmap.height>maxSize)){
+    const scale=maxSize/Math.max(bitmap.width,bitmap.height);
+    const resized=await createImageBitmap(bitmap,{
+      resizeWidth:Math.max(1,Math.round(bitmap.width*scale)),
+      resizeHeight:Math.max(1,Math.round(bitmap.height*scale)),
+      resizeQuality:'medium',
+    });
+    bitmap.close();
+    bitmap=resized;
+  }
+  return bitmap;
+}
+
+async function fetchTexture(url,maxSize){
+  if(!useBitmaps)return loader.loadAsync(url);
+  const bitmap=await decodeBitmap(url,maxSize);
   const texture=new THREE.Texture(bitmap);
   texture.flipY=false;
   texture.needsUpdate=true;
@@ -32,51 +80,179 @@ export function loadManifest(){
   return manifest;
 }
 
-function loadFile(file,color){
-  if(!files.has(file)){
-    files.set(file,fetchTexture(BASE+file).then(texture=>{
-      texture.wrapS=texture.wrapT=THREE.RepeatWrapping;
-      texture.colorSpace=color?THREE.SRGBColorSpace:THREE.NoColorSpace;
-      return texture;
-    }).catch(()=>null));
+function loadFile(file,{color,maxSize,owner='global'}){
+  const existing=files.get(file);
+  if(existing){
+    existing.owners.add(owner);
+    return existing.promise;
   }
-  return files.get(file);
+  const url=BASE+file;
+  const record={owners:new Set([owner]),file,url,color,maxSize,texture:null,promise:null};
+  record.promise=fetchTexture(url,maxSize).then(texture=>{
+    texture.wrapS=texture.wrapT=THREE.RepeatWrapping;
+    texture.colorSpace=color?THREE.SRGBColorSpace:THREE.NoColorSpace;
+    texture.anisotropy=defaultAnisotropy;
+    texture.userData.file=file;
+    texture.userData.url=url;
+    texture.userData.maxSize=maxSize;
+    record.texture=texture;
+    // If this owner was already released while the fetch was in flight, clean up immediately.
+    if(record.owners.size===0){
+      if(typeof texture.image?.close==='function'&&!closedSources.has(texture.source)){
+        texture.image.close();
+        closedSources.add(texture.source);
+      }
+      texture.dispose();
+      files.delete(file);
+      return null;
+    }
+    return texture;
+  }).catch(()=>{
+    files.delete(file);
+    return null;
+  });
+  files.set(file,record);
+  return record.promise;
+}
+
+/**
+ * Release the CPU-side ImageBitmap after WebGL has uploaded the texture, freeing hundreds of MB
+ * of RAM. If the WebGL context is ever lost and restored, reloadClosedBitmaps() restores them
+ * from the browser's HTTP cache.
+ */
+export function releaseBitmap(texture){
+  if(!texture?.userData?.url)return;
+  const image=texture.image;
+  if(typeof image?.close==='function'&&!closedSources.has(texture.source)){
+    closedSources.add(texture.source);
+    image.close();
+  }
+}
+
+/** Restore closed ImageBitmaps from cache after a `webglcontextrestored` event. */
+export async function reloadClosedBitmaps(){
+  if(!useBitmaps)return [];
+  const restored=[];
+  for(const record of files.values()){
+    const tex=record.texture;
+    if(!tex||!closedSources.has(tex.source))continue;
+    try{
+      const bitmap=await decodeBitmap(record.url,record.maxSize);
+      closedSources.delete(tex.source);
+      tex.source.data=bitmap;
+      tex.needsUpdate=true;
+      restored.push(tex);
+    }catch{}
+  }
+  return restored;
+}
+
+/** Release all textures owned exclusively by `owner`, disposing their GPU resources. */
+export function releaseTextureOwner(owner){
+  for(const [file,record] of [...files]){
+    if(!record.owners.has(owner))continue;
+    record.owners.delete(owner);
+    if(record.owners.size>0)continue;
+    files.delete(file);
+    const tex=record.texture;
+    if(tex){
+      if(typeof tex.image?.close==='function'&&!closedSources.has(tex.source)){
+        tex.image.close();
+        closedSources.add(tex.source);
+      }
+      tex.dispose();
+    }
+  }
 }
 
 /**
  * Load textures by id. Missing ids or files are skipped, so the scene still builds without them.
- * `progress` receives the finished fraction.
+ * - `quality` controls resolution capping & whether normal maps are skipped (`light`).
+ * - `concurrency` limits parallel fetches/decodes (use 2 in background so the compositor never starves).
+ * - `yieldFrame` (optional async callback) yields between decodes during background streaming.
+ * - `owner` tags ref-count ownership for distant-region eviction.
  */
-export async function loadTextures(ids,{progress}={}){
+export async function loadTextures(ids,{
+  progress=null,
+  quality='balanced',
+  concurrency=4,
+  yieldFrame=null,
+  owner='global',
+  includeNormals=null,
+  cancelled=null,
+}={}){
   const {textures={}}=await loadManifest();
+  const profile=textureProfile(quality);
+  const wantNormals=includeNormals??profile.includeNormals;
+  const unique=[...new Set(ids)];
   const result=new Map();
+  if(!unique.length){progress?.(1);return result;}
   let done=0,next=0;
-  // a few downloads at a time: queueing hundreds of requests at once costs a long main-thread task
+  const workers=Math.max(1,Math.min(concurrency,unique.length));
   const worker=async()=>{
-    while(next<ids.length){
-      const id=ids[next++],entry=textures[id];
+    while(next<unique.length){
+      if(cancelled?.())return;
+      const id=unique[next++],entry=textures[id];
       if(entry){
-        const [map,normalMap]=await Promise.all([
-          loadFile(entry.albedo,true),
-          entry.normal?loadFile(entry.normal,false):null,
-        ]);
+        if(yieldFrame)await yieldFrame();
+        if(cancelled?.())return;
+        const map=await loadFile(entry.albedo,{color:true,maxSize:profile.albedoSize,owner});
+        let normalMap=null;
+        if(wantNormals&&entry.normal&&!cancelled?.()){
+          if(yieldFrame)await yieldFrame();
+          if(!cancelled?.()){
+            normalMap=await loadFile(entry.normal,{color:false,maxSize:profile.normalSize,owner});
+          }
+        }
         if(map)result.set(id,{...entry,id,map,normalMap});
       }
-      progress?.(++done/ids.length);
+      progress?.(++done/unique.length);
     }
   };
-  await Promise.all(Array.from({length:Math.min(12,ids.length)},worker));
+  await Promise.all(Array.from({length:workers},worker));
   return result;
 }
 
-/** Textures that replace existing facility materials, keyed by glTF material name. */
-export async function loadRetexture(){
+/** Load only the normal map for a texture id (used when upgrading from `light` to `balanced`/`high`). */
+export async function loadNormalFor(id,{quality='balanced',owner='global'}={}){
   const {textures={}}=await loadManifest();
-  const ids=Object.keys(textures).filter(id=>textures[id].targets?.length);
-  const loaded=await loadTextures(ids);
+  const entry=textures[id];
+  if(!entry?.normal)return null;
+  const profile=textureProfile(quality);
+  if(!profile.includeNormals)return null;
+  return loadFile(entry.normal,{color:false,maxSize:profile.normalSize,owner});
+}
+
+/**
+ * Textures that replace existing facility materials, keyed by glTF material name.
+ * Pass `targetNames` (a Set of material names present in a specific GLB) to load ONLY the
+ * retextures needed by that model instead of all 90 at once.
+ */
+export async function loadRetexture(targetNames=null,opts={}){
+  const {textures={}}=await loadManifest();
+  const ids=Object.keys(textures).filter(id=>{
+    const targets=textures[id].targets;
+    if(!targets?.length)return false;
+    return !targetNames||targets.some(name=>targetNames.has(name));
+  });
+  const loaded=await loadTextures(ids,opts);
   const byMaterial=new Map();
-  for(const texture of loaded.values())for(const name of texture.targets)byMaterial.set(name,texture);
+  for(const texture of loaded.values()){
+    for(const name of texture.targets){
+      if(!targetNames||targetNames.has(name))byMaterial.set(name,texture);
+    }
+  }
   return byMaterial;
+}
+
+/** Return the set of glTF material names that manifest.json retextures. */
+export async function retextureTargetNames(){
+  const {textures={}}=await loadManifest();
+  const names=new Set();
+  for(const entry of Object.values(textures)){
+    if(entry.targets?.length)for(const name of entry.targets)names.add(name);
+  }
+  return names;
 }
 
 const a=new THREE.Vector3(), b=new THREE.Vector3(), c=new THREE.Vector3();
@@ -97,6 +273,44 @@ function measure(mesh,stats){
   }
 }
 
+function swapMaterialMaps(material,texture,repeat,oldTextures){
+  if(material.map)oldTextures.add(material.map);
+  const map=cloneTexture(texture.map);
+  map.repeat.set(repeat,repeat);
+  material.map=map;
+  material.color.set(0xffffff);
+  material.userData.retextureId=texture.id;
+  material.userData.retextureRepeat=repeat;
+  if(texture.normalMap){
+    if(material.normalMap)oldTextures.add(material.normalMap);
+    const normal=cloneTexture(texture.normalMap);
+    normal.repeat.set(repeat,repeat);
+    material.normalMap=normal;
+    material.normalScale.set(1,1);
+  }
+  material.needsUpdate=true;
+}
+
+function disposeReplacedTextures(root,oldTextures){
+  if(!oldTextures.size)return;
+  const stillUsed=new Set();
+  root.traverse(object=>{
+    if(!object.isMesh)return;
+    for(const mat of [object.material].flat()){
+      if(!mat)continue;
+      for(const value of Object.values(mat))if(value?.isTexture)stillUsed.add(value);
+    }
+  });
+  for(const tex of oldTextures){
+    if(stillUsed.has(tex))continue;
+    if(typeof tex.image?.close==='function'&&!closedSources.has(tex.source)){
+      tex.image.close();
+      closedSources.add(tex.source);
+    }
+    tex.dispose();
+  }
+}
+
 /**
  * Swap the albedo and normal maps of matching materials. The repeat is set from the mesh's own
  * UV density so each texture shows at its real-world size (`meters`).
@@ -112,20 +326,41 @@ export function applyRetexture(root,byMaterial){
     if(!stats.has(material))stats.set(material,{area:0,uv:0});
     measure(object,stats.get(material));
   });
+  const oldTextures=new Set();
   for(const [material,{area,uv}] of stats){
     const texture=byMaterial.get(material.name);
     const metersPerUv=uv>1e-9?Math.sqrt(area/uv):1;
     const repeat=Math.min(64,Math.max(.05,metersPerUv/(texture.meters||1)));
-    const map=texture.map.clone();
-    map.repeat.set(repeat,repeat);
-    material.map=map;
-    material.color.set(0xffffff);
-    if(texture.normalMap){
-      const normal=texture.normalMap.clone();
-      normal.repeat.set(repeat,repeat);
-      material.normalMap=normal;
-      material.normalScale.set(1,1);
-    }
-    material.needsUpdate=true;
+    swapMaterialMaps(material,texture,repeat,oldTextures);
   }
+  disposeReplacedTextures(root,oldTextures);
+}
+
+/** Time-sliced version of applyRetexture for background region loading. */
+export async function applyRetextureAsync(root,byMaterial,slice=async()=>{}){
+  if(!byMaterial?.size)return;
+  root.updateMatrixWorld(true);
+  const stats=new Map();
+  const matched=[];
+  root.traverse(object=>{
+    if(!object.isMesh||Array.isArray(object.material))return;
+    const material=object.material;
+    if(!byMaterial.has(material.name))return;
+    matched.push(object);
+  });
+  for(const object of matched){
+    const material=object.material;
+    if(!stats.has(material))stats.set(material,{area:0,uv:0});
+    measure(object,stats.get(material));
+    await slice();
+  }
+  const oldTextures=new Set();
+  for(const [material,{area,uv}] of stats){
+    const texture=byMaterial.get(material.name);
+    const metersPerUv=uv>1e-9?Math.sqrt(area/uv):1;
+    const repeat=Math.min(64,Math.max(.05,metersPerUv/(texture.meters||1)));
+    swapMaterialMaps(material,texture,repeat,oldTextures);
+    await slice();
+  }
+  disposeReplacedTextures(root,oldTextures);
 }

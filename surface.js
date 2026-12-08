@@ -10,14 +10,14 @@ const HAZE=new THREE.Color(0xc4d1da),SKY=new THREE.Color(0x9fc3e6);
 
 
 
-export function buildSurface(kit,group){
+export async function buildSurface(kit,group,slice=async()=>{}){
   const R=rng(19);
-  portal(kit,group);
-  yard(kit,group,R);
-  buildings(kit,group);
-  machines(kit,R);
-  shrine(kit);
-  nature(kit,R);
+  portal(kit,group);await slice();
+  yard(kit,group,R);await slice();
+  buildings(kit,group);await slice();
+  machines(kit,R);await slice();
+  shrine(kit);await slice();
+  nature(kit,R);await slice();
   kiosk(kit,group,SURFACE,[SURFACE.terminal[0],Y,SURFACE.terminal[1]],Math.PI);
 }
 
