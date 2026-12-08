@@ -9,78 +9,166 @@ import {buildQuarters} from './quarters.js';
 import {buildOnsen} from './onsen.js';
 import {buildCanteen} from './canteen.js';
 import {buildSurface,buildIncline,extinguisher} from './surface.js';
-import {buildOutside} from './outside.js';
-import {buildOutdoorProps,buildUndergroundProps} from './props.js';
-import {buildUndergroundDetails,buildOutdoorDetails,serverFront} from './details.js';
-import {floorHeight} from './cavern-layout.js';
+import {buildOutside,createSky} from './outside.js';
+import {buildCavernProps,buildQuartersProps,buildOutdoorProps} from './props.js';
+import {buildCavernDetails,buildLakeDetails,buildQuartersDetails,buildYardDetails,buildOutsideDetails,serverFront} from './details.js';
+
+const DRIFT={
+  'lake-water':[.006,.004],'stream-water':[0,-.05],'koi-pond':[.004,.002],
+  'river-water':[-.035,.004],'waterfall':[0,.3],'fountain-water':[.01,.008],
+  'nigori-water:pool':[.004,.003],'clear-onsen-water':[.005,-.003],
+};
+function attachWaterDrift(mesh){
+  const id=Object.keys(DRIFT).find(key=>mesh.material.name.endsWith(key));
+  if(!id)return;
+  const [u,v]=DRIFT[id];
+  mesh.onBeforeRender=()=>{
+    const t=performance.now()/1000,m=mesh.material;
+    m.map?.offset.set(t*u,t*v);
+    m.normalMap?.offset.set(-t*u*1.4,t*v*1.2);
+  };
+}
 
 /**
- * Builds everything beyond room 11: the doorway, the cavern (12) with its two-storey hut (13),
- * the lake chamber (14), the living quarters (15-18, 24) and the open air (19-23).
- * Resolves to one Group named "Wing 12".
- *
- * The work is split into steps; `slice` (see kit.js createSlicer) is awaited between them so the
- * game keeps drawing while this runs in the background. `progress` receives 0..1.
+ * Helper for two-phase region building:
+ * 1. Build geometry into one or more Kits using manifest metadata (discovers exact texture IDs).
+ * 2. Fetch ONLY the texture IDs requested by this region (at quality-appropriate size & low concurrency).
+ * 3. Bind loaded textures onto the region's materials, then merge geometry time-sliced.
  */
-export async function buildExtension({slice=async()=>{},progress=()=>{},onStep=null}={}){
+async function buildRegionParts(owner,opts,setup){
+  const {slice=async()=>{},progress=()=>{},quality='balanced',concurrency=2,yieldFrame=null,cancelled=null}=opts;
   const {textures={}}=await loadManifest();
-  const loaded=await loadTextures(Object.keys(textures),{progress:f=>progress(f*.6)});
-  // three kits share one material cache: underground, the shaft (seen from both sides) and the open air
-  const under=new Kit(loaded),shaft=new Kit(loaded),open=new Kit(loaded);
-  shaft.materials=open.materials=under.materials;
-  const group=new THREE.Group(),underground=new THREE.Group(),outdoor=new THREE.Group();
-  group.name='Wing 12';underground.name='Underground';outdoor.name='Outdoor';
-  group.add(underground,outdoor);
-  let updateSky=()=>{};
-  const steps=[
-    ['doorway',()=>doorway(under,underground)],
-    ['tunnels',()=>tunnels(under)],
-    ['cave',()=>cave(under,underground,slice)],
-    ['hut',()=>hut(under,underground)],
-    ['lake',()=>lake(under,underground,slice)],
-    ['quarters',()=>buildQuarters(under,underground)],
-    ['onsen',()=>buildOnsen(under,underground)],
-    ['canteen',()=>buildCanteen(under,underground)],
-    ['underground props',()=>buildUndergroundProps(under,underground)],
-    ['underground details',()=>buildUndergroundDetails(under)],
-    ['incline',()=>buildIncline(shaft,group)],
-    ['surface',()=>buildSurface(open,outdoor)],
-    ['outside',async()=>{updateSky=await buildOutside(open,outdoor,slice,onStep);}],
-    ['outdoor props',()=>buildOutdoorProps(open,outdoor)],
-    ['outdoor details',()=>buildOutdoorDetails(open)],
-  ];
-  for(const [i,[name,step]] of steps.entries()){
-    const t=performance.now();
-    await step();
-    onStep?.(name,performance.now()-t);
-    progress(.6+.25*(i+1)/steps.length);
-    await slice();
+  if(cancelled?.())return null;
+  const plan=await setup(textures,slice);
+  if(cancelled?.())return null;
+  const ids=new Set();
+  for(const k of plan.kits)for(const id of k.requestedIds)ids.add(id);
+  const loaded=await loadTextures([...ids],{
+    owner,quality,concurrency,yieldFrame,cancelled,
+    progress:f=>progress(.2+f*.55),
+  });
+  if(cancelled?.())return null;
+  for(const k of plan.kits){
+    k.bindTextures(loaded);
+    k.after.push(attachWaterDrift);
   }
-  group.userData.frame=(player,camera,scene)=>{
-    updateSky(player,camera,scene,loaded);
-    const level=floorHeight(player.x,player.z);
-    outdoor.visible=level>1||player.z>158;
-    underground.visible=player.z<168;
-  };
-  const drift={'lake-water':[.006,.004],'stream-water':[0,-.05],'koi-pond':[.004,.002],'river-water':[-.035,.004],'waterfall':[0,.3],'fountain-water':[.01,.008],'nigori-water:pool':[.004,.003],'clear-onsen-water':[.005,-.003]};
-  const animate=mesh=>{
-    const id=Object.keys(drift).find(key=>mesh.material.name.endsWith(key));
-    if(!id)return;
-    const {map,normalMap}=mesh.material,[u,v]=drift[id];
-    mesh.onBeforeRender=()=>{
-      const t=performance.now()/1000;
-      map?.offset.set(t*u,t*v);
-      normalMap?.offset.set(-t*u*1.4,t*v*1.2);
+  plan.onBind?.(loaded);
+  const merges=plan.merges;
+  for(let i=0;i<merges.length;i++){
+    const [kit,parent,prefix]=merges[i];
+    await kit.buildAsync(parent,prefix,slice);
+    if(cancelled?.())return null;
+    progress(.75+.25*(i+1)/merges.length);
+  }
+  return plan.result;
+}
+
+/** Region: Rooms 12 (Cavern), 13 (Control Room 2F), and 14 (Underground Lake). */
+export async function buildCavernRegion(opts={}){
+  return buildRegionParts('cavern',opts,async(textures,slice)=>{
+    const root=new THREE.Group();root.name='Region Cavern';
+    const cavGroup=new THREE.Group();cavGroup.name='Cavern 12-13';
+    const lakeGroup=new THREE.Group();lakeGroup.name='Lake 14';
+    root.add(cavGroup,lakeGroup);
+    const cavKit=new Kit(textures),lakeKit=new Kit(textures);
+    doorway(cavKit,cavGroup);await slice();
+    tunnels(cavKit);await slice();
+    await cave(cavKit,cavGroup,slice);
+    await hut(cavKit,cavGroup,slice);
+    await buildCavernProps(cavKit,slice);
+    await buildCavernDetails(cavKit,slice);
+    await lake(lakeKit,lakeGroup,slice);
+    await buildLakeDetails(lakeKit,slice);
+    return {
+      kits:[cavKit,lakeKit],
+      merges:[[cavKit,cavGroup,'Cavern'],[lakeKit,lakeGroup,'Lake']],
+      result:{group:root,subgroups:[cavGroup,lakeGroup]},
     };
-  };
-  for(const k of [under,shaft,open])k.after.push(animate);
-  for(const [name,k,parent,prefix] of [['merge underground',under,underground,'Cavern'],['merge shaft',shaft,group,'Shaft'],['merge outdoor',open,outdoor,'Outdoor']]){
-    const t=performance.now();
-    await k.buildAsync(parent,prefix,slice);
-    onStep?.(name,performance.now()-t);
-  }
-  progress(.9);
-  return group;
+  });
+}
+
+/** Region: Rooms 15-18 (Living Quarters) + Inclined Shaft leading to the surface. */
+export async function buildQuartersRegion(opts={}){
+  return buildRegionParts('quarters',opts,async(textures,slice)=>{
+    const root=new THREE.Group();root.name='Region Quarters';
+    const qGroup=new THREE.Group();qGroup.name='Quarters 15-18';
+    const shaftGroup=new THREE.Group();shaftGroup.name='Incline Shaft';
+    root.add(qGroup,shaftGroup);
+    const qKit=new Kit(textures),shaftKit=new Kit(textures);
+    await buildQuarters(qKit,qGroup,slice);
+    await buildQuartersProps(qKit,qGroup,slice);
+    await buildQuartersDetails(qKit,slice);
+    buildIncline(shaftKit,shaftGroup);await slice();
+    return {
+      kits:[qKit,shaftKit],
+      merges:[[qKit,qGroup,'Quarters'],[shaftKit,shaftGroup,'Shaft']],
+      result:{group:root,subgroups:[qGroup,shaftGroup]},
+    };
+  });
+}
+
+/** Region: Room 24 (Hot-spring Bathhouse). */
+export async function buildOnsenRegion(opts={}){
+  return buildRegionParts('onsen',opts,async(textures,slice)=>{
+    const group=new THREE.Group();group.name='Region Onsen';
+    const kit=new Kit(textures);
+    await buildOnsen(kit,group,slice);
+    return {
+      kits:[kit],
+      merges:[[kit,group,'Onsen']],
+      result:{group,subgroups:[group]},
+    };
+  });
+}
+
+/** Region: Room 25 (Staff Canteen & Kitchen). */
+export async function buildCanteenRegion(opts={}){
+  return buildRegionParts('canteen',opts,async(textures,slice)=>{
+    const group=new THREE.Group();group.name='Region Canteen';
+    const kit=new Kit(textures);
+    await buildCanteen(kit,group,slice);
+    return {
+      kits:[kit],
+      merges:[[kit,group,'Canteen']],
+      result:{group,subgroups:[group]},
+    };
+  });
+}
+
+/** Region: Zone 19 (Surface Mine Yard) + pre-bound Sky dome & Mountain band. */
+export async function buildSurfaceRegion(opts={}){
+  return buildRegionParts('surface',opts,async(textures,slice)=>{
+    const group=new THREE.Group();group.name='Region Surface';
+    const skyGroup=new THREE.Group();skyGroup.name='Sky';
+    const kit=new Kit(textures);
+    kit.need('sky-clouds');
+    kit.need('mountain-range');
+    await buildSurface(kit,group,slice);
+    await buildYardDetails(kit,slice);
+    const sky=createSky(skyGroup,opts.sun);
+    return {
+      kits:[kit],
+      merges:[[kit,group,'Surface']],
+      onBind:loaded=>sky.bind(loaded),
+      result:{group,skyGroup,sky,subgroups:[group]},
+    };
+  });
+}
+
+/** Region: Zones 20-23 (Wider Outdoor World), partitioned into 64m spatial cells for culling. */
+export async function buildOutsideRegion(opts={}){
+  return buildRegionParts('outside',opts,async(textures,slice)=>{
+    const group=new THREE.Group();group.name='Region Outside';
+    const kit=new Kit(textures,{cellSize:64});
+    await buildOutside(kit,group,slice);
+    await buildOutdoorProps(kit,group,slice);
+    await buildOutsideDetails(kit,slice);
+    return {
+      kits:[kit],
+      merges:[[kit,group,'Outside']],
+      result:{group,spatialParent:group},
+    };
+  });
 }
 
 const props=(room,type)=>room.props.filter(p=>p.type===type);
@@ -88,7 +176,7 @@ const props=(room,type)=>room.props.filter(p=>p.type===type);
 // ---------- rock shells and tunnels ----------
 
 /** Lat-long dome over an ellipse with noisy rock relief; `holes` cut openings for tunnels. */
-function shell(e,{holes,seed,amp=1.3,meters=3}){
+async function shell(e,{holes,seed,amp=1.3,meters=3},slice=async()=>{}){
   const seg=120,rings=42,thetaMax=Math.PI*.56;
   const tiles=Math.round(2*Math.PI*Math.sqrt((e.rx*e.rx+e.rz*e.rz)/2)/meters);
   const pos=[],uv=[];
@@ -103,14 +191,18 @@ function shell(e,{holes,seed,amp=1.3,meters=3}){
       x+=dx*d;y+=ct*d*.7;z+=dz*d;
       pos.push(x,y,z);uv.push(j/seg*tiles,y/meters);
     }
+    if(i%6===0)await slice();
   }
   const index=[];
   const c=(k,o)=>pos[k*3+o];
-  for(let i=0;i<rings;i++)for(let j=0;j<seg;j++){
-    const a=i*(seg+1)+j,b=a+seg+1,cc=b+1,d=a+1;
-    const mx=(c(a,0)+c(b,0)+c(cc,0)+c(d,0))/4,my=(c(a,1)+c(b,1)+c(cc,1)+c(d,1))/4,mz=(c(a,2)+c(b,2)+c(cc,2)+c(d,2))/4;
-    if(holes.some(h=>h.cut(mx,my,mz)))continue;
-    index.push(a,b,d,b,cc,d);
+  for(let i=0;i<rings;i++){
+    for(let j=0;j<seg;j++){
+      const a=i*(seg+1)+j,b=a+seg+1,cc=b+1,d=a+1;
+      const mx=(c(a,0)+c(b,0)+c(cc,0)+c(d,0))/4,my=(c(a,1)+c(b,1)+c(cc,1)+c(d,1))/4,mz=(c(a,2)+c(b,2)+c(cc,2)+c(d,2))/4;
+      if(holes.some(h=>h.cut(mx,my,mz)))continue;
+      index.push(a,b,d,b,cc,d);
+    }
+    if(i%10===0)await slice();
   }
   const geo=new THREE.BufferGeometry();
   geo.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
@@ -186,7 +278,7 @@ async function cave(kit,group,slice=async()=>{}){
     {x:0,z:CAVE.cz+CAVE.rz,cut:(x,y,z)=>Math.abs(x)<2.15&&y<3.5&&z>CAVE.cz+CAVE.rz*.6},
     {x:16.7,z:EAST_TUNNEL.z,cut:(x,y,z)=>Math.abs(z-EAST_TUNNEL.z)<1.55&&y<3.1&&x>CAVE.cx+CAVE.rx*.6},
   ];
-  kit.add(shell(CAVE,{holes,seed:3}),kit.tex('cave-basalt',{variant:'shell',side:THREE.DoubleSide}));
+  kit.add(await shell(CAVE,{holes,seed:3},slice),kit.tex('cave-basalt',{variant:'shell',side:THREE.DoubleSide}));
   await slice();
   kit.add(new THREE.PlaneGeometry(40,33.5),kit.tex('cave-gravel'),{pos:[0,0,101.75],rot:[-Math.PI/2,0,0],world:2});
 
@@ -369,7 +461,7 @@ function caveDetails(kit,R){
 
 // ---------- two-storey hut (ground floor exterior + room 13 upstairs) ----------
 
-function hut(kit,group){
+async function hut(kit,group,slice=async()=>{}){
   const siding=kit.tex('corrugated-siding'),corten=kit.tex('corten-plate'),roof=kit.tex('standing-seam-roof');
   const steel=kit.tex('dark-steel'),yellow=kit.tex('safety-yellow-steel'),grey=kit.tex('rack-powder');
   const {x1,x2,z1,z2,upper,ceiling}=HUT,cx=(x1+x2)/2,cz=(z1+z2)/2,top=6.3;
@@ -436,6 +528,7 @@ function hut(kit,group){
   for(const x of [lx1,lx1+1.2,lx2])rail([x,upper,rz],[x,upper+.95,rz]);
   rail([lx2,upper,z1-.05],[lx2,upper+.95,z1-.05]);
 
+  await slice();
   // ---- room 13 interior ----
   const ix1=x1+.23,ix2=x2-.23,iz1=z1+.23,iz2=z2-.23,icx=(ix1+ix2)/2,icz=(iz1+iz2)/2,ih=ceiling-upper;
   kit.add(box(ix2-ix1,.1,iz2-iz1),kit.tex('vinyl-floor'),{pos:[icx,upper-.05,icz],world:1.2});
@@ -491,9 +584,9 @@ function hut(kit,group){
 
 async function lake(kit,group,slice=async()=>{}){
   const R=rng(14);
-  kit.add(shell(LAKE,{seed:9,amp:1.1,meters:2,holes:[
+  kit.add(await shell(LAKE,{seed:9,amp:1.1,meters:2,holes:[
     {x:0,z:LAKE.cz-LAKE.rz,cut:(x,y,z)=>Math.abs(x)<2.15&&y<3.5&&z<LAKE.cz-LAKE.rz*.6},
-  ]}),kit.tex('mossy-rock',{variant:'shell',side:THREE.DoubleSide}));
+  ]},slice),kit.tex('mossy-rock',{variant:'shell',side:THREE.DoubleSide}));
   // shore terrain sloping into the water
   const g=new THREE.PlaneGeometry(30,25.5,30,26);g.rotateX(-Math.PI/2);g.translate(0,0,131.25);
   const p=g.attributes.position;

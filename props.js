@@ -14,11 +14,14 @@ const turn=(x,y,z,angle)=>{
 const blob=(kit,id,pos,scale,seed,opts={})=>kit.add(planarUV(lumpy(new THREE.IcosahedronGeometry(1,2),.3,2.4,seed),opts.meters??.6),kit.tex(id,{variant:opts.variant??'blob',side:THREE.DoubleSide}),{pos,scale});
 
 // ================= outdoors =================
-export function buildOutdoorProps(kit,group){
+export async function buildOutdoorProps(kit,group,slice=async()=>{}){
   const R=rng(31);
   plaza(kit,group,R);
+  await slice();
   village(kit,group,R);
+  await slice();
   camp(kit,group,R);
+  await slice();
 }
 
 function plaza(kit,group,R){
@@ -193,10 +196,19 @@ function camp(kit,group,R){
 }
 
 // ================= underground and rooms =================
-export function buildUndergroundProps(kit,group){
+export async function buildCavernProps(kit,slice=async()=>{}){
   const R=rng(41);
   caveLab(kit,R);
+  await slice();
+}
+export async function buildQuartersProps(kit,group,slice=async()=>{}){
+  const R=rng(42);
   rooms(kit,group,R);
+  await slice();
+}
+export async function buildUndergroundProps(kit,group,slice=async()=>{}){
+  await buildCavernProps(kit,slice);
+  await buildQuartersProps(kit,group,slice);
 }
 
 function caveLab(kit,R){

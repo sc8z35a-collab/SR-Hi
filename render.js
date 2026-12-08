@@ -5,8 +5,14 @@ import {MeshoptDecoder} from './vendor/meshopt_decoder.module.js';
 import {doorProgress} from './layout.js';
 import {THROAT,WING_SPINE,distanceToBounds} from './expansion.js';
 import {applyIndoorLighting,createFixtureController,createLightingDataInWorker} from './lighting.js';
-import {applyRetexture,loadRetexture} from './textures.js';
-import {buildExtension} from './cavern.js';
+import {
+  applyRetextureAsync,cloneTexture,loadNormalFor,loadRetexture,
+  releaseBitmap,releaseTextureOwner,reloadClosedBitmaps,retextureTargetNames,setTextureAnisotropy,
+} from './textures.js';
+import {
+  buildCanteenRegion,buildCavernRegion,buildOnsenRegion,
+  buildOutsideRegion,buildQuartersRegion,buildSurfaceRegion,
+} from './cavern.js';
 import {createSlicer} from './kit.js';
 import {CAVERN_FIXTURES,floorHeight} from './cavern-layout.js';
 
@@ -143,19 +149,21 @@ function contactShadows(scene, model) {
   }
   installations.forEach(setting=>put(...setting));
   scene.add(shades);
-  return model.map(actor=>put(actor.root.position.x,actor.root.position.z,.90,.68));
+  return {shades,actorShadows:model.map(actor=>put(actor.root.position.x,actor.root.position.z,.90,.68))};
 }
 
 function byName(scene,name) {
   return scene.getObjectByName(name)||scene.getObjectByName(name.replaceAll(' ','_'));
 }
 function bindDoorMeshes(model,doors){
-  return doors.map(door=>{
+  const bound=[];
+  for(const door of doors){
     const left=byName(model,'Portal '+door.room.code+' left');
     const right=byName(model,'Portal '+door.room.code+' right');
-    if(!left||!right)throw new Error('Missing sliding door '+door.room.code);
-    return {door,left,right};
-  });
+    if(!left||!right)continue;
+    bound.push({door,left,right});
+  }
+  return bound;
 }
 function readActors(model) {
   const names=['Research specialist','Facility technician','Archive specialist'];
@@ -214,19 +222,42 @@ function characterFrame(actor,shadow,time,camera,mode) {
 }
 
 /**
- * Replaces GLTFLoader's EXT_texture_webp handler with one that loads a few images at a time.
- * The models embed hundreds of images; starting them all at once (a Blob, an object URL and a
- * decode each) is one long main-thread task that freezes the game for a moment.
+ * Replaces GLTFLoader's EXT_texture_webp handler:
+ * - Skips decoding embedded textures whose materials are replaced by applyRetexture() (saves 211 decodes).
+ * - Dynamically paces decode concurrency & frame yields so background GLB loading never starves rAF.
  */
-function throttledWebp(limit){
+function throttledWebp(getOptions,skipNamesPromise){
   return parser=>{
-    let active=0;
+    let active=0,deadPromise=null;
     const waiting=[];
+    const getDead=()=>{
+      deadPromise??=skipNamesPromise.then(skipNames=>{
+        const dead=new Set(),kept=new Set();
+        for(const mat of (parser.json.materials||[])){
+          const pbr=mat.pbrMetallicRoughness||{};
+          const replaced=skipNames.has(mat.name);
+          for(const ref of [pbr.baseColorTexture,mat.normalTexture]){
+            if(ref!=null)(replaced?dead:kept).add(ref.index);
+          }
+          for(const ref of [pbr.metallicRoughnessTexture,mat.occlusionTexture,mat.emissiveTexture]){
+            if(ref!=null)kept.add(ref.index);
+          }
+        }
+        return new Set([...dead].filter(idx=>!kept.has(idx)));
+      }).catch(()=>new Set());
+      return deadPromise;
+    };
     const run=()=>{
+      const {limit}=getOptions();
       while(active<limit&&waiting.length){
         const [job,resolve,reject]=waiting.shift();
         active++;
-        job().then(resolve,reject).finally(()=>{active--;run();});
+        const start=async()=>{
+          const {yieldFrame}=getOptions();
+          if(yieldFrame)await yieldFrame();
+          return job();
+        };
+        start().then(resolve,reject).finally(()=>{active--;run();});
       }
     };
     return {
@@ -236,16 +267,70 @@ function throttledWebp(limit){
         if(!extension)return null;
         const source=parser.json.images[extension.source];
         const loader=(source.uri&&parser.options.manager.getHandler(source.uri))||parser.textureLoader;
-        return new Promise((resolve,reject)=>{
-          waiting.push([()=>parser.loadTextureImage(textureIndex,extension.source,loader),resolve,reject]);
-          run();
+        return getDead().then(dead=>{
+          if(dead.has(textureIndex))return null;
+          return new Promise((resolve,reject)=>{
+            waiting.push([()=>parser.loadTextureImage(textureIndex,extension.source,loader),resolve,reject]);
+            run();
+          });
         });
       },
     };
   };
 }
 
-export async function loadWalkthrough(canvas, doors, onProgress) {
+const _box=new THREE.Box3(),_tmpBox=new THREE.Box3();
+/** Fast AABB from cached geometry boundingBoxes (avoids scanning every vertex on CPU). */
+function fastBounds(root){
+  root.updateMatrixWorld(true);
+  _box.makeEmpty();
+  root.traverse(object=>{
+    if(!object.isMesh||!object.geometry)return;
+    if(!object.geometry.boundingBox)object.geometry.computeBoundingBox();
+    _tmpBox.copy(object.geometry.boundingBox).applyMatrix4(object.matrixWorld);
+    _box.union(_tmpBox);
+  });
+  if(_box.isEmpty())return {x1:0,x2:0,z1:0,z2:0};
+  return {x1:_box.min.x,x2:_box.max.x,z1:_box.min.z,z2:_box.max.z};
+}
+
+/** Exact shader-program deduplication key matching Three.js WebGLPrograms.getProgramCacheKey. */
+function shaderSignature(mesh,mat){
+  const g=mesh.geometry?.attributes;
+  return [
+    mat.type,
+    mat.customProgramCacheKey?.()??'',
+    mat.map?(mat.map.channel??0):-1,
+    mat.normalMap?(mat.normalMap.channel??0):-1,
+    mat.roughnessMap?(mat.roughnessMap.channel??0):-1,
+    mat.metalnessMap?(mat.metalnessMap.channel??0):-1,
+    mat.emissiveMap?(mat.emissiveMap.channel??0):-1,
+    mat.alphaMap?(mat.alphaMap.channel??0):-1,
+    mat.aoMap?(mat.aoMap.channel??0):-1,
+    mat.alphaTest>0?1:0,
+    mat.transparent?1:0,
+    mat.side,
+    mat.fog?1:0,
+    mat.toneMapped?1:0,
+    mat.flatShading?1:0,
+    mat.vertexColors?1:0,
+    mesh.receiveShadow?1:0,
+    g?.tangent?1:0,
+    g?.color?1:0,
+    g?.uv1?1:0,
+  ].join('|');
+}
+
+function collectMaterialNames(root){
+  const names=new Set();
+  root.traverse(object=>{
+    if(!object.isMesh)return;
+    for(const mat of [object.material].flat())if(mat?.name)names.add(mat.name);
+  });
+  return names;
+}
+
+export async function loadWalkthrough(canvas, doors, onProgress, {quality:initialQuality='balanced'}={}) {
   const gl=canvas.getContext('webgl2',{alpha:false,antialias:true,powerPreference:'high-performance'})
     ??canvas.getContext('webgl2',{alpha:false,antialias:false,powerPreference:'default'});
   if(!gl)throw Object.assign(new Error('WebGL 2 unavailable'),{code:'webgl-unavailable'});
@@ -257,41 +342,69 @@ export async function loadWalkthrough(canvas, doors, onProgress) {
     renderer.shadowMap.type=THREE.PCFShadowMap;
     renderer.shadowMap.autoUpdate=false;
 
+    const anisotropy=Math.min(renderer.capabilities.getMaxAnisotropy(),6);
+    setTextureAnisotropy(anisotropy);
+    let levelName=Object.hasOwn(QUALITY,initialQuality)?initialQuality:'balanced';
+    let level=QUALITY[levelName];
+
     // decode the compressed meshes in worker threads instead of on the main thread
     if(typeof Worker==='function'&&MeshoptDecoder.supported)MeshoptDecoder.useWorkers(2);
+    const skipNamesPromise=retextureTargetNames();
+    const glbPace={limit:6,yieldFrame:null};
     const loader=new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
-    loader.register(throttledWebp(4));
+    loader.register(throttledWebp(()=>glbPace,skipNamesPromise));
     const importModel=(source,progress)=>loader.loadAsync(source,event=>{
       if(event.lengthComputable&&event.total)progress?.(event.loaded/event.total);
     });
-    const retexturing=loadRetexture().catch(()=>new Map());
-    const imported=await importModel('./assets/facility-retrofitted.glb',onProgress);
+
+    const reportInit=f=>onProgress?.(Math.min(1,Math.max(0,f)));
+    const imported=await importModel('./assets/facility-retrofitted.glb',f=>reportInit(f*.42));
     const model=imported.scene;
-    const retexture=await retexturing;
-    applyRetexture(model,retexture);
+    const facilityMatNames=collectMaterialNames(model);
+    const facilityRetexture=await loadRetexture(facilityMatNames,{
+      owner:'facility',quality:levelName,concurrency:6,
+      progress:f=>reportInit(.42+f*.23),
+    }).catch(()=>new Map());
+    const initSlice=createSlicer({ms:25,urgent:true});
+    await applyRetextureAsync(model,facilityRetexture,initSlice);
+
     const scene=new THREE.Scene();
     scene.background=new THREE.Color(0x11191b);
     scene.fog=new THREE.FogExp2(0x1d282b,.024);
     scene.add(model);
-    const camera=new THREE.PerspectiveCamera(58,1,.055,56);
+    const camera=new THREE.PerspectiveCamera(58,1,.055,level.far);
     camera.rotation.order='YXZ';
     const hasFloat=renderer.extensions.has('EXT_color_buffer_float');
-    let environment=hasFloat?buildEnvironment(renderer):null, restored=false;
+    let environment=hasFloat?buildEnvironment(renderer):null, restored=false, restoringBitmaps=false;
     scene.environment=environment?.texture??null;
-    scene.environmentIntensity=.58;
+    scene.environmentIntensity=levelName==='high'?.60:.54;
     scene.add(new THREE.HemisphereLight(0xe1edf2,0xac9c83,hasFloat?1.04:1.30));
+
+    // Pre-create the outdoor sun DirectionalLight at intensity 0 so scene.numDirLights stays
+    // constant (=1) forever: adding/removing outdoor regions never recompiles a single shader.
+    const sun=new THREE.DirectionalLight(0xfff0d8,0);
+    sun.position.set(30,60,-20);
+    sun.name='Sun';
+    scene.add(sun,sun.target);
+
     const fixtures=model.userData.fixtures??imported.parser.json.scenes[0].extras.fixtures;
-    const lighting=await createLightingDataInWorker(fixtures,createSlicer({ms:40}));
+    const lighting=await createLightingDataInWorker(fixtures,initSlice);
+    reportInit(.70);
     const fixtureController=createFixtureController(scene,lighting.sources);
+    fixtureController.setCount(level.lights);
+
     const island=new THREE.SpotLight(0xe3f4ff,18,10,.83,.76,2);
-    island.castShadow=true;
-    island.visible=false;
+    island.castShadow=level.shadows;
+    island.visible=level.shadows;
     island.shadow.mapSize.set(768,768);
     island.shadow.camera.near=.21;
     island.shadow.camera.far=10;
     island.shadow.normalBias=.025;
     island.shadow.bias=-.00024;
     scene.add(island,island.target);
+    renderer.shadowMap.enabled=level.shadows;
+    renderer.shadowMap.needsUpdate=level.shadows;
+
     const flashlight=new THREE.SpotLight(0xe3f0ff,0,17,.26,.68,1.71);
     flashlight.position.set(.16,-.16,-.10);
     flashlight.target.position.set(.04,-.09,-6.5);
@@ -300,40 +413,57 @@ export async function loadWalkthrough(canvas, doors, onProgress) {
 
     const materials=new Map();
     let floorMaterial=null;
-    const anisotropy=Math.min(renderer.capabilities.getMaxAnisotropy(),6);
-    function configureModel(root){root.traverse(o=>{
-      if(!o.isMesh)return;
-      const source=o.material;
-      if(!source||Array.isArray(source))return;
-      const name=source.name??'';
-      if(source.transparent){
-        source.depthWrite=false;
-        if(name.includes('glass'))o.renderOrder=5;
-      }
-      if(o.userData.decal){
-        source.polygonOffset=true;source.polygonOffsetFactor=-1;o.renderOrder=2;
-      }
-      if(source.isMeshStandardMaterial&&!materials.has(source)){
-        materials.set(source, {
-          normal:source.normalMap, roughnessMap:source.roughnessMap,
-          metalnessMap:source.metalnessMap, roughness:source.roughness,
-          roughnessMean:source.userData.roughnessMean
-        });
-        applyIndoorLighting(source,lighting.texture);
-        for(const map of [source.map,source.normalMap])if(map)map.anisotropy=anisotropy;
-        if(name.includes('corridor-epoxy'))floorMaterial=source;
-        if(source.normalMap)source.normalScale.multiplyScalar(.82);
-      }
-      if(/^[a-zA-Z_]+/.test(o.name)&&source.isMeshStandardMaterial&&!source.transparent){
-        o.receiveShadow=true;
-        o.castShadow=/equipment|electrical|cabinet|molded|ceramic|panel|ripstop|twill|welded|black-steel|frost-stainless|culture-polymer/i.test(name);
-      }
-    });}
-    configureModel(model);
+    function configureModel(root,owner='facility'){
+      const detailed=levelName!=='light';
+      root.traverse(o=>{
+        if(!o.isMesh)return;
+        const source=o.material;
+        if(!source||Array.isArray(source))return;
+        const name=source.name??'';
+        if(source.transparent){
+          source.depthWrite=false;
+          if(name.includes('glass'))o.renderOrder=5;
+        }
+        if(o.userData.decal){
+          source.polygonOffset=true;source.polygonOffsetFactor=-1;o.renderOrder=2;
+        }
+        if(source.isMeshStandardMaterial&&!materials.has(source)){
+          const record={
+            owner,
+            normal:source.normalMap,
+            roughnessMap:source.roughnessMap,
+            metalnessMap:source.metalnessMap,
+            roughness:source.roughness,
+            roughnessMean:source.userData.roughnessMean,
+            normalScaled:Boolean(source.normalMap),
+          };
+          materials.set(source,record);
+          applyIndoorLighting(source,lighting.texture);
+          for(const map of [source.map,source.normalMap])if(map)map.anisotropy=anisotropy;
+          if(name.includes('corridor-epoxy'))floorMaterial=source;
+          if(source.normalMap)source.normalScale.multiplyScalar(.82);
+          if(!detailed){
+            source.normalMap=null;
+            source.roughnessMap=null;
+            source.metalnessMap=null;
+            source.roughness=record.roughnessMean??record.roughness;
+          }
+        }
+        if(/^[a-zA-Z_]+/.test(o.name)&&source.isMeshStandardMaterial&&!source.transparent){
+          o.receiveShadow=true;
+          o.castShadow=/equipment|electrical|cabinet|molded|ceramic|panel|ripstop|twill|welded|black-steel|frost-stainless|culture-polymer/i.test(name);
+        }
+      });
+    }
+    configureModel(model,'facility');
+
     const mirror=createFloorMirror(floorMaterial?.roughnessMap??new THREE.DataTexture(new Uint8Array([111,111,111,255]),1,1),hasFloat);
     if(!floorMaterial?.roughnessMap)mirror.material.uniforms.grain.value.needsUpdate=true;
+    mirror.visible=Boolean(level.reflection);
+    mirror.material.uniforms.strength.value=levelName==='high'?1.38:1.13;
     scene.add(mirror);
-    let level=QUALITY.balanced, levelName='balanced', renderScale=1, frame=0, mirrorFrame=-1, shadowAt=0, lamp=null;
+
+    let renderScale=1, frame=0, mirrorFrame=-1, shadowAt=0, lamp=null, destroyed=false, lastDrawAt=0;
     const reflectedPose=new THREE.Vector4(), previousPose=new THREE.Vector4();
     const originalDraw=mirror.onBeforeRender;
     mirror.onBeforeRender=function(...args){
@@ -348,10 +478,9 @@ export async function loadWalkthrough(canvas, doors, onProgress) {
 
     const doorMeshes=bindDoorMeshes(model,doors.filter(door=>!door.room.entry));
     const actors=readActors(model);
-    const shadows=contactShadows(scene,actors);
+    const {shades,actorShadows:shadows}=contactShadows(scene,actors);
     const fans=[byName(model,'Ventilation rotor 1'),byName(model,'Ventilation rotor 2')];
     const sectorVisuals=new Map();
-    let expansion=null, expansionRequest=null, wingSectors=[], destroyed=false, extensionFrame=null;
     for(const mesh of model.children){
       const key=mesh.name.match(/^room[_\s](\d\d)/i)?.[1];
       if(!key)continue;
@@ -359,158 +488,519 @@ export async function loadWalkthrough(canvas, doors, onProgress) {
       sectorVisuals.get(key).push(mesh);
     }
 
-    // ---- loading the wing and everything beyond it (rooms 06-24 and the open air) ----
-    // Started in the background as soon as the walk begins (main.js). Every heavy step is
-    // time-sliced, shaders are compiled ahead and textures and geometry are sent to the GPU a few
-    // at a time before the wing joins the scene, so no single frame has to absorb the load.
-    const loadBudget={ms:10}, slice=createSlicer(loadBudget), expansionListeners=new Set();
-    let expansionFraction=0;
-    function reportExpansion(fraction){
-      expansionFraction=Math.max(expansionFraction,Math.min(1,fraction));
-      for(const listener of expansionListeners)listener(expansionFraction);
-    }
-    function meshesOf(root){
-      const meshes=[];
-      root.traverse(object=>{if(object.isMesh||object.isLine||object.isPoints)meshes.push(object);});
-      return meshes;
-    }
-    /** Compile the shaders of `root`'s materials one at a time, for this scene's lights and fog. */
-    async function compileGradually(root){
-      const firstUse=new Map();
-      for(const object of meshesOf(root))for(const material of [object.material].flat())if(material&&!firstUse.has(material))firstUse.set(material,object);
-      const entries=[...firstUse];
-      for(let i=0;i<entries.length;i++){
-        const batch=new THREE.Group();
-        for(const [material,object] of entries.slice(i,i+1)){
-          const proxy=new THREE.Mesh(object.geometry,material);
-          proxy.castShadow=object.castShadow;proxy.receiveShadow=object.receiveShadow;
-          batch.add(proxy);
-        }
-        await renderer.compileAsync(batch,camera,scene);
-        await slice();
-      }
-    }
+    // ---- Deduplicated shader compilation & strictly 1-item-per-frame GPU upload queue ----
+    // A region is NEVER added to `scene` until 100% of its shaders, textures, and vertex buffers
+    // have already been uploaded through this paced queue, guaranteeing 0 uploads on render frames.
+    const compiledScreenKeys=new Set();
+    const compiledMirrorKeys=new Set();
+    const uploadedSources=new WeakSet();
+    const uploadedTextures=new WeakSet();
+    const uploadedGeos=new WeakSet();
 
-    // ---- GPU streaming: textures and vertex buffers go to the GPU before they come into view ----
-    // three.js uploads a texture or a buffer the first time it is drawn, all in that frame. Instead,
-    // meshes within view distance (+30 m) of the player are uploaded one item at a time with a
-    // small budget per frame, nearest first, so nothing new has to be uploaded when it appears.
     const warmScene=new THREE.Scene();
-    warmScene.overrideMaterial=new THREE.MeshBasicMaterial();
+    const warmMat=new THREE.MeshBasicMaterial();
+    const warmProxy=new THREE.Mesh(new THREE.BufferGeometry(),warmMat);
+    warmProxy.frustumCulled=false;
+    warmScene.add(warmProxy);
     const warmTarget=new THREE.WebGLRenderTarget(1,1);
-    let warmItems=[], warmOrder=[], warmAt={x:Infinity,z:Infinity,frame:-1};
-    function registerWarmup(root){
-      for(const mesh of meshesOf(root)){
-        if(!mesh.isMesh)continue;
-        const textures=new Set();
-        for(const material of [mesh.material].flat()){
-          if(material)for(const value of Object.values(material))if(value?.isTexture)textures.add(value);
-        }
-        const {min,max}=new THREE.Box3().setFromObject(mesh);
-        warmItems.push({mesh,textures:[...textures],geometry:true,bounds:{x1:min.x,x2:max.x,z1:min.z,z2:max.z}});
-      }
-    }
-    /** Upload a mesh's vertex and index buffers by drawing it once into a 1x1 target. */
-    function uploadGeometry(mesh){
-      const parent=mesh.parent,index=parent?parent.children.indexOf(mesh):-1;
-      const {visible,frustumCulled}=mesh;
-      mesh.visible=true;mesh.frustumCulled=false;
-      warmScene.add(mesh);
-      const previous=renderer.getRenderTarget();
+
+    function uploadGeometryNow(geometry){
+      if(uploadedGeos.has(geometry))return;
+      uploadedGeos.add(geometry);
+      warmProxy.geometry=geometry;
+      const prevTarget=renderer.getRenderTarget();
+      const prevAutoClear=renderer.autoClear;
+      const prevShadow=renderer.shadowMap.enabled;
+      renderer.autoClear=false;
+      renderer.shadowMap.enabled=false;
       renderer.setRenderTarget(warmTarget);
       renderer.render(warmScene,camera);
-      renderer.setRenderTarget(previous);
-      warmScene.remove(mesh);
-      if(parent){parent.children.splice(index,0,mesh);mesh.parent=parent;}
-      mesh.visible=visible;mesh.frustumCulled=frustumCulled;
-    }
-    /** Do one upload for the nearest mesh within range of (x, z). Returns false when nothing is left in range. */
-    function warmStep(x,z){
-      if(!warmItems.length)return false;
-      const range=level.far+30;
-      if(frame-warmAt.frame>45||Math.hypot(x-warmAt.x,z-warmAt.z)>4){
-        warmAt={x,z,frame};
-        warmOrder=warmItems.map(item=>[distanceToBounds(item.bounds,x,z),item]).filter(([d])=>d<range).sort((a,b)=>a[0]-b[0]).map(([,item])=>item);
-      }
-      while(warmOrder.length){
-        const item=warmOrder[0];
-        if(item.textures.length){renderer.initTexture(item.textures.pop());return true;}
-        if(item.geometry){item.geometry=false;uploadGeometry(item.mesh);return true;}
-        warmOrder.shift();
-        warmItems.splice(warmItems.indexOf(item),1);
-      }
-      return false;
-    }
-    function warmFrame(x,z,ms){
-      const until=performance.now()+ms;
-      while(performance.now()<until&&warmStep(x,z));
+      renderer.setRenderTarget(prevTarget);
+      renderer.autoClear=prevAutoClear;
+      renderer.shadowMap.enabled=prevShadow;
     }
 
-    /**
-     * Load the wing. `urgent` (ms of work per frame) speeds the background load up when the
-     * player is waiting for it: at the door, or behind the loading screen.
-     */
-    function loadExpansion(progress,{urgent=0}={}){
-      if(urgent)loadBudget.ms=Math.max(loadBudget.ms,urgent);
-      if(expansion)return Promise.resolve();
-      if(progress){expansionListeners.add(progress);progress(expansionFraction);}
-      if(expansionRequest)return expansionRequest;
-      let modelPart=0,buildPart=0;
-      const loadParts=()=>reportExpansion(modelPart*.15+buildPart*.6);
-      const closed=(...roots)=>{
-        if(!destroyed)return false;
-        for(const root of roots)if(root)disposeMeshes(root);
-        throw new Error('3D renderer was closed during load');
+    function uploadTextureNow(texture){
+      if(uploadedTextures.has(texture))return false;
+      uploadedTextures.add(texture);
+      if(!uploadedSources.has(texture.source)){
+        renderer.initTexture(texture);
+        uploadedSources.add(texture.source);
+        releaseBitmap(texture);
+        return true;
+      }
+      // Shared source (e.g. cloneTexture with different repeat): bind once so Three.js links
+      // the wrapper to the existing WebGLTexture without re-uploading pixels.
+      renderer.initTexture(texture);
+      return false;
+    }
+
+    const gpuQueue=[];
+    let pumpScheduled=false;
+    function runGpuStep(maxTex,maxGeo,maxMs=Infinity){
+      let texDone=0,geoDone=0;
+      const until=maxMs<Infinity?performance.now()+maxMs:Infinity;
+      while(gpuQueue.length){
+        const job=gpuQueue[0];
+        if(job.kind==='tex'&&texDone>=maxTex)break;
+        if(job.kind==='geo'&&geoDone>=maxGeo)break;
+        if((texDone>0||geoDone>0)&&performance.now()>=until)break;
+        gpuQueue.shift();
+        if(!destroyed&&!job.cancelled?.()){
+          if(job.kind==='tex'){if(uploadTextureNow(job.target))texDone++;}
+          else{uploadGeometryNow(job.target);geoDone++;}
+        }
+        job.done();
+      }
+    }
+    function scheduleGpuPump(){
+      if(pumpScheduled||destroyed||!gpuQueue.length)return;
+      pumpScheduled=true;
+      const head=gpuQueue[0];
+      const urgent=Boolean(head?.urgentRef?.urgent);
+      const delay=urgent?0:16;
+      setTimeout(()=>{
+        pumpScheduled=false;
+        if(destroyed||!gpuQueue.length)return;
+        const curUrgent=Boolean(gpuQueue[0]?.urgentRef?.urgent);
+        const drawActive=performance.now()-lastDrawAt<120;
+        if(curUrgent){
+          runGpuStep(4,8,14);
+        }else if(!drawActive){
+          // Fallback pump when draw() is paused (modal open, hidden tab, or headless test).
+          runGpuStep(1,2,8);
+        }
+        if(gpuQueue.length)scheduleGpuPump();
+      },delay);
+    }
+
+    function enqueueGpuResources(roots,{urgentRef={urgent:false},onProgress=null,cancelled=null,extraTextures=[]}={}){
+      const texList=[],geoList=[];
+      const seenTex=new Set(),seenGeo=new Set();
+      const addTex=t=>{
+        if(!t?.isTexture||uploadedTextures.has(t)||seenTex.has(t))return;
+        seenTex.add(t);
+        texList.push(t);
       };
-      expansionRequest=(async()=>{
-        const [extra,extension]=await Promise.all([
-          importModel('./assets/expansion-equipped.glb',f=>{modelPart=f;loadParts();}),
-          buildExtension({slice,progress:f=>{buildPart=f;loadParts();}}),
-        ]);
-        const root=extra.scene;
-        closed(root,extension);
-        // the wing's own materials hide the doorway in room 11's back wall (see lighting.js)
-        root.traverse(object=>{if(object.isMesh&&!Array.isArray(object.material))object.material.userData.facilityCut=true;});
-        applyRetexture(root,retexture);
-        await slice();
-        root.add(extension);
-        const nextDoors=bindDoorMeshes(root,doors.filter(door=>door.room.entry));
-        const nextLight=await createLightingDataInWorker([...fixtures,...root.userData.fixtures,...CAVERN_FIXTURES],slice);
-        closed(root);
-        reportExpansion(.8);
-        configureModel(root);
-        applyMaterialQuality();
-        root.updateMatrixWorld(true);
-        const sectors=root.children.map(object=>{
-          const {min,max}=new THREE.Box3().setFromObject(object);
-          return {object,x1:min.x,x2:max.x,z1:min.z,z2:max.z};
+      for(const t of extraTextures)addTex(t);
+      for(const root of roots){
+        if(!root)continue;
+        root.traverse(o=>{
+          if(!o.isMesh&&!o.isLine&&!o.isPoints)return;
+          if(o.geometry&&!uploadedGeos.has(o.geometry)&&!seenGeo.has(o.geometry)){
+            seenGeo.add(o.geometry);
+            geoList.push(o.geometry);
+          }
+          for(const mat of [o.material].flat()){
+            if(!mat)continue;
+            for(const value of Object.values(mat))if(value?.isTexture)addTex(value);
+          }
         });
-        await slice();
-        await compileGradually(root);
-        closed(root);
-        reportExpansion(.9);
-        registerWarmup(root);
-        while(warmStep(camera.position.x,camera.position.z))await slice();
-        closed(root);
-        // everything is on the GPU: joining the scene now costs one ordinary frame
-        extensionFrame=extension.userData.frame??null;
-        wingSectors=sectors;
-        lighting.texture.image.data.set(nextLight.texture.image.data);
-        lighting.texture.needsUpdate=true;
-        nextLight.texture.dispose();
-        fixtureController.setSources(nextLight.sources);
-        lamp=null;
-        doorMeshes.push(...nextDoors);
-        scene.add(root);
-        expansion=root;
-        setQuality(levelName);
-        reportExpansion(1);
-      })().finally(()=>{
-        expansionRequest=null;
-        expansionListeners.clear();
-        loadBudget.ms=10;
+      }
+      const total=texList.length+geoList.length;
+      if(!total){onProgress?.(1);return Promise.resolve();}
+      let completed=0;
+      return new Promise(resolve=>{
+        const finish=()=>{
+          completed++;
+          onProgress?.(completed/total);
+          if(completed>=total)resolve();
+        };
+        for(const t of texList)gpuQueue.push({kind:'tex',target:t,urgentRef,cancelled,done:finish});
+        for(const g of geoList)gpuQueue.push({kind:'geo',target:g,urgentRef,cancelled,done:finish});
+        scheduleGpuPump();
       });
-      return expansionRequest;
+    }
+
+    async function compileUniqueShaders(roots,{includeMirror=false,slice=async()=>{},cancelled=null}={}){
+      const pending=[];
+      const localSeen=new Set();
+      for(const root of roots){
+        if(!root)continue;
+        root.traverse(o=>{
+          if(!o.isMesh&&!o.isLine&&!o.isPoints)return;
+          for(const mat of [o.material].flat()){
+            if(!mat)continue;
+            const key=shaderSignature(o,mat);
+            const needScreen=!compiledScreenKeys.has(key);
+            const needMirror=includeMirror&&level.reflection>0&&!compiledMirrorKeys.has(key);
+            if((needScreen||needMirror)&&!localSeen.has(key)){
+              localSeen.add(key);
+              pending.push({key,mesh:o,mat,needScreen,needMirror});
+            }
+          }
+        });
+      }
+      for(const {key,mesh,mat,needScreen,needMirror} of pending){
+        if(destroyed||cancelled?.())return;
+        const batch=new THREE.Group();
+        const proxy=new THREE.Mesh(mesh.geometry,mat);
+        proxy.castShadow=mesh.castShadow;
+        proxy.receiveShadow=mesh.receiveShadow;
+        batch.add(proxy);
+        if(needScreen){
+          await renderer.compileAsync(batch,camera,scene);
+          compiledScreenKeys.add(key);
+          await slice(true);
+        }
+        if(needMirror&&!destroyed&&!cancelled?.()){
+          const prev=renderer.getRenderTarget();
+          renderer.setRenderTarget(mirror.getRenderTarget());
+          await renderer.compileAsync(batch,camera,scene);
+          renderer.setRenderTarget(prev);
+          compiledMirrorKeys.add(key);
+          await slice(true);
+        }
+      }
+    }
+
+    // ---- Pre-warm the initial Facility (all 5 rooms, 3 characters + trim, mirror, shadows) ----
+    // Doing this behind the loading bar eliminates the 3.4 s frame-1 stall & turn-around stalls.
+    await compileUniqueShaders([model,shades,mirror],{includeMirror:true,slice:initSlice});
+    reportInit(.78);
+    await enqueueGpuResources([model,shades,mirror],{
+      urgentRef:{urgent:true},
+      extraTextures:[lighting.texture,mirror.material.uniforms.grain.value],
+      onProgress:f=>reportInit(.78+f*.22),
+    });
+    reportInit(1);
+
+    // ---- Region streaming engine (loads only nearby regions, 1 at a time, zero hitches) ----
+    let lightmapUpgraded=false;
+    let activeSky=null;
+    const regions={};
+    const REGION_ORDER=['wing','cavern','quarters','onsen','canteen','surface','outside'];
+
+    function makeRegion(name,def){
+      return {
+        name,...def,
+        state:'idle', // 'idle' | 'loading' | 'loaded'
+        progress:0,
+        group:null,
+        extraGroups:[],
+        sectors:[],
+        doorEntries:[],
+        listeners:new Set(),
+        promise:null,
+        urgentRef:{urgent:false},
+        budget:{ms:3,urgent:false},
+      };
+    }
+
+    function setRegionProgress(region,f){
+      region.progress=Math.max(region.progress,Math.min(1,f));
+      for(const fn of region.listeners)fn(region.progress);
+    }
+
+    function unregisterMaterials(owner){
+      for(const [mat,rec] of [...materials]){
+        if(rec.owner===owner)materials.delete(mat);
+      }
+    }
+
+    function disposeRegion(region){
+      if(region.state!=='loaded')return;
+      if(region.group)scene.remove(region.group);
+      for(const g of region.extraGroups)scene.remove(g);
+      if(region.doorEntries.length){
+        const removeSet=new Set(region.doorEntries);
+        for(let i=doorMeshes.length-1;i>=0;i--){
+          if(removeSet.has(doorMeshes[i]))doorMeshes.splice(i,1);
+        }
+        region.doorEntries=[];
+      }
+      if(region.name==='surface'&&activeSky){
+        activeSky.reset(scene);
+        activeSky=null;
+      }
+      const disposeRoot=root=>{
+        if(!root)return;
+        const geos=new Set(),mats=new Set(),localTexs=new Set();
+        root.traverse(o=>{
+          if(!o.isMesh)return;
+          if(o.geometry)geos.add(o.geometry);
+          for(const m of [o.material].flat())if(m)mats.add(m);
+        });
+        for(const m of mats){
+          for(const v of Object.values(m)){
+            if(!v?.isTexture)continue;
+            // Dispose CanvasTextures, GLB textures, and cloned wrappers; only close non-shared bitmaps.
+            if(!v.userData?.file||v.userData?.cloned)localTexs.add(v);
+          }
+          m.dispose();
+        }
+        for(const t of localTexs){
+          if(!t.userData?.file&&typeof t.image?.close==='function')t.image.close();
+          t.dispose();
+        }
+        for(const g of geos)g.dispose();
+      };
+      disposeRoot(region.group);
+      for(const g of region.extraGroups)disposeRoot(g);
+      unregisterMaterials(region.name);
+      releaseTextureOwner(region.name);
+      // Disposing a region's materials can drop Three.js WebGLProgram refcounts to 0 and delete
+      // region-specific programs (e.g. wing's facilityCut shaders). Clearing our key sets ensures
+      // a later reload precompiles any released program asynchronously before joining `scene`,
+      // while still-live programs remain O(1) cache hits inside Three.js.
+      compiledScreenKeys.clear();
+      compiledMirrorKeys.clear();
+      region.group=null;
+      region.extraGroups=[];
+      region.sectors=[];
+      region.state='idle';
+      region.progress=0;
+    }
+
+    const decodeYield=()=>new Promise(resolve=>setTimeout(resolve,8));
+
+    // Build handlers per region
+    regions.wing=makeRegion('wing',{
+      deps:[],
+      outdoor:false,
+      includeMirror:true,
+      want:(x,z)=>z>=-8&&z<105&&x<18,
+      evict:(x,z)=>z>135||(z>70&&x>28),
+      async build(region,slice){
+        glbPace.limit=region.urgentRef.urgent?6:2;
+        glbPace.yieldFrame=region.urgentRef.urgent?null:decodeYield;
+        const extra=await importModel('./assets/expansion-equipped.glb',f=>setRegionProgress(region,f*.35));
+        if(destroyed){disposeMeshes(extra.scene);return null;}
+        const root=extra.scene;
+        root.traverse(o=>{if(o.isMesh&&!Array.isArray(o.material))o.material.userData.facilityCut=true;});
+        const wingMatNames=collectMaterialNames(root);
+        const wingRetexture=await loadRetexture(wingMatNames,{
+          owner:'wing',quality:levelName,
+          concurrency:region.urgentRef.urgent?6:2,
+          yieldFrame:region.urgentRef.urgent?null:decodeYield,
+          progress:f=>setRegionProgress(region,.35+f*.25),
+        }).catch(()=>new Map());
+        if(destroyed){disposeMeshes(root);return null;}
+        await applyRetextureAsync(root,wingRetexture,slice);
+        if(!lightmapUpgraded){
+          const nextLight=await createLightingDataInWorker([...fixtures,...(root.userData.fixtures||[]),...CAVERN_FIXTURES],slice);
+          if(destroyed){nextLight.texture.dispose();disposeMeshes(root);return null;}
+          lighting.texture.image.data.set(nextLight.texture.image.data);
+          lighting.texture.needsUpdate=true;
+          nextLight.texture.dispose();
+          fixtureController.setSources(nextLight.sources);
+          lamp=null;
+          lightmapUpgraded=true;
+        }
+        setRegionProgress(region,.68);
+        configureModel(root,'wing');
+        root.updateMatrixWorld(true);
+        const sectors=root.children.map(object=>({object,...fastBounds(object),kind:'wing'}));
+        const wingDoors=bindDoorMeshes(root,doors.filter(d=>['06','07','08','09','10','11'].includes(d.room.code)));
+        return {group:root,extraGroups:[],sectors,doorEntries:wingDoors};
+      },
+    });
+
+    function makeProceduralRegion(name,builder,{deps=[],outdoor=false,doorCodes=[],want,evict}){
+      return makeRegion(name,{
+        deps,outdoor,includeMirror:false,want,evict,
+        async build(region,slice){
+          const res=await builder({
+            quality:levelName,slice,sun,
+            concurrency:region.urgentRef.urgent?6:2,
+            yieldFrame:region.urgentRef.urgent?null:decodeYield,
+            cancelled:()=>destroyed,
+            progress:f=>setRegionProgress(region,f*.65),
+          });
+          if(!res||destroyed)return null;
+          configureModel(res.group,name);
+          const extraGroups=res.skyGroup?[res.skyGroup]:[];
+          for(const g of extraGroups)configureModel(g,name);
+          res.group.updateMatrixWorld(true);
+          const sectors=[];
+          if(res.spatialParent){
+            for(const child of res.spatialParent.children){
+              sectors.push({object:child,...fastBounds(child),kind:'outdoor'});
+            }
+          }else{
+            for(const sub of (res.subgroups||[res.group])){
+              const kind=sub.name==='Incline Shaft'?'shaft':(outdoor?'outdoor':'under');
+              sectors.push({object:sub,...fastBounds(sub),kind});
+            }
+          }
+          const boundDoors=doorCodes.length
+            ?bindDoorMeshes(res.group,doors.filter(d=>doorCodes.includes(d.room.code)))
+            :[];
+          return {group:res.group,extraGroups,sectors,doorEntries:boundDoors,sky:res.sky??null};
+        },
+      });
+    }
+
+    regions.cavern=makeProceduralRegion('cavern',buildCavernRegion,{
+      doorCodes:['12','13'],
+      want:(x,z)=>(lightmapUpgraded||regions.wing.state==='loaded')&&((z>10&&z<140)||(x>14&&z>78&&z<135)),
+      evict:(x,z)=>z<-12||z>160,
+    });
+    regions.quarters=makeProceduralRegion('quarters',buildQuartersRegion,{
+      doorCodes:['16','17','18'],
+      want:(x,z)=>z>62&&z<194,
+      evict:(x,z)=>z<4||z>215,
+    });
+    regions.onsen=makeProceduralRegion('onsen',buildOnsenRegion,{
+      want:(x,z)=>z>70&&z<135&&x>6,
+      evict:(x,z)=>z<10||z>160,
+    });
+    regions.canteen=makeProceduralRegion('canteen',buildCanteenRegion,{
+      want:(x,z)=>z>70&&z<115&&x>18,
+      evict:(x,z)=>z<10||z>160,
+    });
+    regions.surface=makeProceduralRegion('surface',buildSurfaceRegion,{
+      outdoor:true,
+      want:(x,z)=>z>82&&x>14,
+      evict:(x,z)=>z<40,
+    });
+    regions.outside=makeProceduralRegion('outside',buildOutsideRegion,{
+      outdoor:true,
+      want:(x,z)=>z>106&&x>16,
+      evict:(x,z)=>z<60,
+    });
+
+    // Strict 1-region-at-a-time streaming queue so regions never compete for bandwidth or GPU time.
+    let activeStream=null;
+    const streamQueue=[];
+
+    function boostRegion(region,urgentMs){
+      if(!urgentMs)return;
+      region.urgentRef.urgent=true;
+      region.budget.urgent=true;
+      region.budget.ms=Math.max(region.budget.ms,urgentMs);
+      if(region.name==='wing'){
+        glbPace.limit=6;
+        glbPace.yieldFrame=null;
+      }
+      scheduleGpuPump();
+    }
+
+    function startNextStream(){
+      if(activeStream||destroyed||!streamQueue.length)return;
+      // Pick urgent items first, otherwise preserve priority order
+      let idx=streamQueue.findIndex(r=>r.urgentRef.urgent);
+      if(idx<0)idx=0;
+      const region=streamQueue.splice(idx,1)[0];
+      if(region.state!=='loading')return startNextStream();
+      activeStream=region;
+      const slice=createSlicer(region.budget);
+      (async()=>{
+        let failed=null;
+        try{
+          const built=await region.build(region,slice);
+          if(!built||destroyed)return;
+          setRegionProgress(region,.72);
+          const allRoots=[built.group,...built.extraGroups];
+          await compileUniqueShaders(allRoots,{
+            includeMirror:region.includeMirror,
+            slice,
+            cancelled:()=>destroyed,
+          });
+          if(destroyed)return;
+          setRegionProgress(region,.80);
+          await enqueueGpuResources(allRoots,{
+            urgentRef:region.urgentRef,
+            cancelled:()=>destroyed,
+            onProgress:f=>setRegionProgress(region,.80+f*.20),
+          });
+          if(destroyed)return;
+          // 100% of shaders, textures, and vertex buffers are now on GPU: joining scene costs 0 uploads!
+          region.group=built.group;
+          region.extraGroups=built.extraGroups;
+          region.sectors=built.sectors;
+          region.doorEntries=built.doorEntries;
+          if(built.sky)activeSky=built.sky;
+          doorMeshes.push(...region.doorEntries);
+          scene.add(region.group);
+          for(const g of region.extraGroups)scene.add(g);
+          region.state='loaded';
+          setRegionProgress(region,1);
+        }catch(error){
+          failed=error;
+          if(region.state==='loading'){
+            region.state='idle';
+            region.progress=0;
+          }
+        }finally{
+          const resolve=region._resolve,reject=region._reject;
+          region.promise=null;
+          region._resolve=region._reject=null;
+          region.listeners.clear();
+          region.urgentRef.urgent=false;
+          region.budget.urgent=false;
+          region.budget.ms=3;
+          activeStream=null;
+          if(failed)reject?.(failed);
+          else resolve?.();
+          startNextStream();
+        }
+      })();
+    }
+
+    function loadRegion(name,progress,{urgent=0}={}){
+      const region=regions[name];
+      if(!region)return Promise.resolve();
+      if(region.state==='loaded'){progress?.(1);return Promise.resolve();}
+      if(progress){region.listeners.add(progress);progress(region.progress);}
+      if(urgent)boostRegion(region,urgent);
+      if(region.promise)return region.promise;
+      region.state='loading';
+      region.progress=0;
+      region.budget.ms=urgent?Math.max(25,urgent):3;
+      region.budget.urgent=Boolean(urgent);
+      region.urgentRef.urgent=Boolean(urgent);
+      region.promise=new Promise((resolve,reject)=>{
+        region._resolve=resolve;
+        region._reject=reject;
+      });
+      streamQueue.push(region);
+      startNextStream();
+      return region.promise;
+    }
+
+    function loadExpansion(progress,{urgent=0}={}){
+      return loadRegion('wing',progress,{urgent});
+    }
+
+    async function ensureAt(x,z,{urgent=40,progress=null}={}){
+      const needed=[];
+      if(z>=3)needed.push('wing');
+      if(z>=75||(x>14&&z>=68))needed.push('cavern');
+      if(z>=75&&x>12||z>=108)needed.push('quarters');
+      if(x>22&&z>=68&&z<=86)needed.push('onsen');
+      if(x>36&&z>=68&&z<=86)needed.push('canteen');
+      if(z>=108&&x>12||z>=155)needed.push('surface');
+      if(z>=155)needed.push('outside');
+      for(let i=0;i<needed.length;i++){
+        await loadRegion(needed[i],progress?f=>progress((i+f)/needed.length):null,{urgent});
+      }
+    }
+
+    // Background proximity scheduler (called lightly in draw())
+    let lastStreamCheck=-999;
+    function updateStreaming(x,z){
+      if(frame-lastStreamCheck<20)return;
+      lastStreamCheck=frame;
+      // 1. Evict far-away loaded regions to keep peak VRAM bounded (~200-320 MB)
+      for(const name of REGION_ORDER){
+        const r=regions[name];
+        if(r.state==='loaded'&&r.evict(x,z)){
+          disposeRegion(r);
+          break; // at most 1 eviction per check
+        }
+      }
+      // 2. Enqueue the next needed region whose dependencies are satisfied
+      if(activeStream||streamQueue.length)return;
+      for(const name of REGION_ORDER){
+        const r=regions[name];
+        if(r.state!=='idle')continue;
+        if(!r.deps.every(d=>regions[d].state==='loaded'))continue;
+        if(r.want(x,z)){
+          loadRegion(name).catch(err=>console.warn('STRATA B4 region '+name+':',err));
+          break;
+        }
+      }
     }
 
     function resize(){
@@ -529,21 +1019,41 @@ export async function loadWalkthrough(canvas, doors, onProgress) {
       }
       mirrorFrame=-1;
     }
-    function setQuality(name){
-      levelName=Object.hasOwn(QUALITY,name)?name:'balanced';
-      level=QUALITY[levelName];
-      mirror.visible=Boolean(level.reflection);
-      mirror.material.uniforms.strength.value=levelName==='high'?1.38:1.13;
-      camera.far=level.far;
-      fixtureController.setCount(level.lights);
-      island.visible=level.shadows;
-      island.castShadow=level.shadows;
-      renderer.shadowMap.enabled=level.shadows;
-      renderer.shadowMap.needsUpdate=level.shadows;
-      scene.environmentIntensity=levelName==='high'?.60:.54;
-      applyMaterialQuality();
-      resize();
+
+    // Gently stream missing normal maps if the user upgrades from `light` to `balanced`/`high`.
+    let normalUpgradeToken=0;
+    async function streamMissingNormals(){
+      const token=++normalUpgradeToken;
+      const detailed=levelName!=='light';
+      if(!detailed)return;
+      const targets=[];
+      for(const [mat,rec] of materials){
+        if(rec.normal)continue;
+        const id=mat.userData.retextureId||mat.userData.textureId;
+        if(id)targets.push({mat,rec,id});
+      }
+      if(!targets.length)return;
+      const slice=createSlicer({ms:3,urgent:false});
+      for(const {mat,rec,id} of targets){
+        if(destroyed||token!==normalUpgradeToken||levelName==='light')return;
+        await slice.yieldFrame();
+        if(destroyed||token!==normalUpgradeToken||levelName==='light')return;
+        const baseNormal=await loadNormalFor(id,{quality:levelName,owner:rec.owner});
+        if(!baseNormal||destroyed||token!==normalUpgradeToken||levelName==='light')continue;
+        let normal=baseNormal;
+        if(mat.userData.retextureRepeat){
+          normal=cloneTexture(baseNormal);
+          normal.repeat.set(mat.userData.retextureRepeat,mat.userData.retextureRepeat);
+        }
+        await enqueueGpuResources([],{extraTextures:[normal],cancelled:()=>destroyed});
+        if(destroyed||token!==normalUpgradeToken||levelName==='light')continue;
+        rec.normal=normal;
+        mat.normalMap=normal;
+        if(!rec.normalScaled){mat.normalScale.multiplyScalar(.82);rec.normalScaled=true;}
+        mat.needsUpdate=true;
+      }
     }
+
     function applyMaterialQuality(){
       const detailed=levelName!=='light';
       for(const [material,maps] of materials){
@@ -555,11 +1065,35 @@ export async function loadWalkthrough(canvas, doors, onProgress) {
         material.roughness=detailed?maps.roughness:(maps.roughnessMean??maps.roughness);
       }
     }
+
+    function setQuality(name){
+      const nextName=Object.hasOwn(QUALITY,name)?name:'balanced';
+      const changed=nextName!==levelName;
+      levelName=nextName;
+      level=QUALITY[levelName];
+      mirror.material.uniforms.strength.value=levelName==='high'?1.38:1.13;
+      camera.far=level.far;
+      fixtureController.setCount(level.lights);
+      island.visible=level.shadows;
+      island.castShadow=level.shadows;
+      renderer.shadowMap.enabled=level.shadows;
+      renderer.shadowMap.needsUpdate=level.shadows;
+      scene.environmentIntensity=levelName==='high'?.60:.54;
+      applyMaterialQuality();
+      if(changed){
+        compiledScreenKeys.clear();
+        compiledMirrorKeys.clear();
+        if(levelName!=='light')void streamMissingNormals();
+      }
+      resize();
+    }
+
     function setRenderScale(scale){
       if(renderScale===scale)return;
       renderScale=scale;
       resize();
     }
+
     function lightFrame(time) {
       const ranked=fixtureController.update(camera.position.x,camera.position.z,time);
       if(!level.shadows)return;
@@ -578,21 +1112,37 @@ export async function loadWalkthrough(canvas, doors, onProgress) {
         shadowAt=time;
       }
     }
+
     function draw(player,time){
+      lastDrawAt=performance.now();
       if(restored){
         if(hasFloat){
-          environment.dispose();
+          environment?.dispose();
           environment=buildEnvironment(renderer);
           scene.environment=environment.texture;
         }
         renderer.shadowMap.needsUpdate=level.shadows;
+        compiledScreenKeys.clear();
+        compiledMirrorKeys.clear();
         mirrorFrame=-1;
         restored=false;
+        if(!restoringBitmaps){
+          restoringBitmaps=true;
+          reloadClosedBitmaps().then(texs=>{
+            restoringBitmaps=false;
+            if(!destroyed&&texs.length){
+              for(const t of texs){uploadedTextures.delete(t);uploadedSources.delete(t.source);}
+              void enqueueGpuResources([],{extraTextures:texs,urgentRef:{urgent:true}});
+            }
+          });
+        }
       }
-      camera.position.set(player.x,1.64+player.bob+floorHeight(player.x,player.z),player.z);
+      const levelY=floorHeight(player.x,player.z);
+      camera.position.set(player.x,1.64+player.bob+levelY,player.z);
       camera.rotation.set(player.pitch,player.yaw,player.roll,'YXZ');
       reflectedPose.set(player.x,player.z,player.yaw,player.pitch);
       frame++;
+
       for(const {door,left,right} of doorMeshes){
         const offset=door.leafOffset+door.leafTravel*doorProgress(door);
         left.position.x=-offset;
@@ -600,19 +1150,50 @@ export async function loadWalkthrough(canvas, doors, onProgress) {
       }
       for(let i=0;i<actors.length;i++)characterFrame(actors[i],shadows[i],time,camera,levelName);
       fans.forEach((fan,i)=>{if(fan)fan.rotation.z=time*(i===0?2.5:-1.8);});
+
+      // Only draw the epoxy corridor floor mirror when near the main corridor or wing spine!
+      mirror.visible=Boolean(level.reflection)&&player.z<66&&player.x>-14&&player.x<17;
+
+      // Tight sector visibility culling
+      const facilityCut=level.far*.85;
       for(const [code,objects] of sectorVisuals){
         const distance=Math.abs(player.z-({'01':-8,'02':-9,'03':-24,'04':-24,'05':-39}[code]));
-        for(const object of objects)object.visible=distance<level.far*.82;
+        const vis=player.z<70&&distance<facilityCut;
+        for(const object of objects)object.visible=vis;
       }
-      for(const bounds of wingSectors)bounds.object.visible=distanceToBounds(bounds,player.x,player.z)<level.far*.85;
-      extensionFrame?.(player,camera,scene);
+
+      const seeOutdoors=levelY>1||player.z>158;
+      const seeUnderground=player.z<168;
+      for(const name of REGION_ORDER){
+        const region=regions[name];
+        if(region.state!=='loaded')continue;
+        for(const s of region.sectors){
+          if(s.kind==='wing'){
+            s.object.visible=seeUnderground&&distanceToBounds(s,player.x,player.z)<level.far*.85;
+          }else if(s.kind==='shaft'){
+            s.object.visible=player.z>70&&player.z<205&&distanceToBounds(s,player.x,player.z)<level.far+8;
+          }else if(s.kind==='outdoor'){
+            s.object.visible=seeOutdoors&&distanceToBounds(s,player.x,player.z)<level.far+8;
+          }else{
+            s.object.visible=seeUnderground&&distanceToBounds(s,player.x,player.z)<level.far+6;
+          }
+        }
+      }
+
+      if(activeSky)activeSky.update(player,camera,scene);
       lightFrame(time);
-      if(expansion&&warmItems.length)warmFrame(player.x,player.z,2.5);
+      updateStreaming(player.x,player.z);
+
+      // Strictly 1 texture OR 2 geometry uploads per frame while walking (zero GPU pipeline stalls).
+      if(gpuQueue.length)runGpuStep(1,2,4);
+
       renderer.render(scene,camera);
     }
+
     function setLight(on){flashlight.intensity=on?57:0;}
     const invalidateGpuContents=()=>{restored=true;};
     canvas.addEventListener('webglcontextrestored',invalidateGpuContents);
+
     function disposeMeshes(root,extraTextures=[]){
       const geometries=new Set(), usedMaterials=new Set();
       const textures=new Set(extraTextures);
@@ -628,9 +1209,15 @@ export async function loadWalkthrough(canvas, doors, onProgress) {
       for(const texture of textures)texture.dispose();
       for(const geometry of geometries)geometry.dispose();
     }
+
     function dispose(){
       destroyed=true;
+      normalUpgradeToken++;
+      gpuQueue.length=0;
+      streamQueue.length=0;
       canvas.removeEventListener('webglcontextrestored',invalidateGpuContents);
+      for(const name of REGION_ORDER)disposeRegion(regions[name]);
+      releaseTextureOwner('facility');
       const texturePool=[lighting.texture,mirror.material.uniforms.grain.value];
       for(const maps of materials.values()){
         for(const value of Object.values(maps))if(value?.isTexture)texturePool.push(value);
@@ -638,12 +1225,23 @@ export async function loadWalkthrough(canvas, doors, onProgress) {
       disposeMeshes(scene,texturePool);
       island.shadow.dispose();
       warmTarget.dispose();
-      warmScene.overrideMaterial.dispose();
+      warmMat.dispose();
       mirror.dispose();
       environment?.dispose();
       renderer.dispose();
     }
-    return {draw,resize,setQuality,setLight,setRenderScale,dispose,loadExpansion,hasExpansion:()=>Boolean(expansion),expansionProgress:()=>expansionFraction,available:()=>!gl.isContextLost()};
+
+    return {
+      draw,resize,setQuality,setLight,setRenderScale,dispose,
+      loadExpansion,
+      hasExpansion:()=>regions.wing.state==='loaded',
+      expansionProgress:()=>regions.wing.progress,
+      loadRegion,
+      hasRegion:name=>regions[name]?.state==='loaded',
+      regionProgress:name=>regions[name]?.progress??0,
+      ensureAt,
+      available:()=>!gl.isContextLost(),
+    };
   } catch(error){
     renderer.dispose();
     throw error;

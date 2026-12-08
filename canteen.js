@@ -37,10 +37,10 @@ function bowlGeometry(r,h,foot=.35){
   return g;
 }
 
-export function buildCanteen(kit,group){
-  shell(kit,group);
-  dining(kit);
-  kitchen(kit);
+export async function buildCanteen(kit,group,slice=async()=>{}){
+  shell(kit,group);await slice();
+  dining(kit);await slice();
+  kitchen(kit);await slice();
   kiosk(kit,group,CANTEEN_ROOM,[CANTEEN_ROOM.terminal[0],0,CANTEEN_ROOM.terminal[1]],Math.PI/2);
 }
 

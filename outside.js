@@ -1,5 +1,6 @@
 import * as THREE from './vendor/three.module.js';
 import {box,cyl,planarUV,roundUV,scaleUV,lumpy,smoothstep,rng,kiosk,sign} from './kit.js';
+import {cloneTexture} from './textures.js';
 import {
   Y,INCLINE,YARD,STREAM,RIVER,BRIDGE,FOOTBRIDGE,ROADS,HQ,PLAZA,PARKING,HELIPAD,PADDIES,TEMPLE,TREES,
   HQ_ZONE,RIVER_ZONE,VILLAGE,PLATEAU,groundHeight as G,inclineFloor,fbm2,inRect,
@@ -37,7 +38,6 @@ export async function buildOutside(kit,group,slice=async()=>{},onStep=null){
     onStep?.('outside/'+name,performance.now()-t);
     await slice();
   }
-  return sky(group);
 }
 
 // ---------- helpers ----------
@@ -97,9 +97,20 @@ async function terrain(kit,slice=async()=>{}){
     await slice();
   }
   const h=(i,j)=>H[Math.min(nz,Math.max(0,j))*(nx+1)+Math.min(nx,Math.max(0,i))];
-  const normal=(i,j)=>{const v=new THREE.Vector3(h(i-1,j)-h(i+1,j),2*step,h(i,j-1)-h(i,j+1));return v.normalize();};
-  const buckets={};
-  const push=(key,verts)=>(buckets[key]??=[]).push(...verts);
+  const cellSize=kit.cellSize||64;
+  const buckets=new Map();
+  const push=(cellKey,id,quad)=>{
+    const k=cellKey+'|'+id;
+    let list=buckets.get(k);
+    if(!list){list={id,pos:[],norm:[]};buckets.set(k,list);}
+    for(const [a,b] of quad){
+      const vx=x1+a*step,vy=h(a,b),vz=z1+b*step;
+      const nx=h(a-1,b)-h(a+1,b),ny=2*step,nz2=h(a,b-1)-h(a,b+1);
+      const len=Math.hypot(nx,ny,nz2)||1;
+      list.pos.push(vx,vy,vz);
+      list.norm.push(nx/len,ny/len,nz2/len);
+    }
+  };
   const crown=z=>inclineFloor(z)+INCLINE.crown+.4;
   const trail=[[92,200],[96,192],[100,186],[104,181],[108,178.5]],temple=[[-41,300],[-41,312],[-41,319.5]];
   const nearPath=(x,z,path,w)=>path.some(([ax,az],k)=>{if(!k)return false;const [bx,bz]=path[k-1],dx=bx-ax,dz=bz-az,t=Math.max(0,Math.min(1,((x-ax)*dx+(z-az)*dz)/(dx*dx+dz*dz)));return Math.hypot(x-ax-dx*t,z-az-dz*t)<w;});
@@ -125,19 +136,22 @@ async function terrain(kit,slice=async()=>{}){
     else if(inRect(YARD,cx,cz,1)||inRect({x1:-22,x2:66,z1:194,z2:262},cx,cz))key='grass-field';
     else if(cz>318&&cx<-30)key='forest-floor';
     else key=fbm2(cx*.06,cz*.06)>.52?'forest-floor':'meadow-grass';
-    const vert=([a,b])=>[x1+a*step,h(a,b),z1+b*step];
-    push(key,[q[0],q[3],q[1],q[1],q[3],q[2]].map(([a,b])=>({p:vert([a,b]),n:normal(a,b)})));
+    const cellKey=Math.floor(cx/cellSize)+','+Math.floor(cz/cellSize);
+    push(cellKey,key,[q[0],q[3],q[1],q[1],q[3],q[2]]);
   }
-  for(const [id,vs] of Object.entries(buckets)){
+  const meterMap={'rocky-cliff':4,'tea-rows':2,'stone-steps':1.5,'river-pebbles':1,'moss-ground':1,'mountain-trail':1.5};
+  for(const {id,pos,norm} of buckets.values()){
+    const count=pos.length/3;
     const g=new THREE.BufferGeometry();
-    g.setAttribute('position',new THREE.Float32BufferAttribute(vs.flatMap(v=>v.p),3));
-    g.setAttribute('normal',new THREE.Float32BufferAttribute(vs.flatMap(v=>[v.n.x,v.n.y,v.n.z]),3));
-    const meters={'rocky-cliff':4,'tea-rows':2,'stone-steps':1.5,'river-pebbles':1,'moss-ground':1,'mountain-trail':1.5}[id]??2;
-    const uv=new Float32Array(vs.length*2);
-    vs.forEach((v,k)=>{
-      if(id==='rocky-cliff'){uv[k*2]=(v.p[0]+v.p[2])/meters;uv[k*2+1]=v.p[1]/meters;}
-      else{uv[k*2]=v.p[0]/meters;uv[k*2+1]=v.p[2]/meters;}
-    });
+    g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+    g.setAttribute('normal',new THREE.Float32BufferAttribute(norm,3));
+    const meters=meterMap[id]??2;
+    const uv=new Float32Array(count*2);
+    for(let k=0;k<count;k++){
+      const px=pos[k*3],py=pos[k*3+1],pz=pos[k*3+2];
+      if(id==='rocky-cliff'){uv[k*2]=(px+pz)/meters;uv[k*2+1]=py/meters;}
+      else{uv[k*2]=px/meters;uv[k*2+1]=pz/meters;}
+    }
     g.setAttribute('uv',new THREE.BufferAttribute(uv,2));
     kit.add(g,kit.tex(id));
     await slice();
@@ -550,12 +564,14 @@ async function trees(kit,R,slice=async()=>{}){
   }
   // undergrowth: ferns and shrubs under groves, grass tufts in open meadows
   for(const t of TREES){
+    await slice();
     if(R()>.35||t.kind==='sakura')continue;
     const a=R()*Math.PI*2,d=1.4+R()*1.6,x=t.x+Math.cos(a)*d,z=t.z+Math.sin(a)*d,y=G(x,z);
     const id=R()<.6?'fern':'bush-leaves';
     kit.add(planarUV(lumpy(new THREE.SphereGeometry(1,10,6,0,Math.PI*2,0,Math.PI/2),.25,2,x),1),kit.tex(id,{variant:'low',side:THREE.DoubleSide}),{pos:[x,y-.05,z],scale:[.55+R()*.4,.35+R()*.25,.55+R()*.4]});
   }
   for(let i=0;i<140;i++){
+    await slice();
     const x=-56+R()*178,z=200+R()*134;
     if(ROADS.some(r=>inRect(r,x,z,1.5))||PADDIES.some(p=>inRect(p,x,z,1))||inRect(PLAZA,x,z,1)||inRect(PARKING,x,z,1)||inRect(HQ,x,z,2))continue;
     if(x>RIVER.x1-3&&Math.abs(z-RIVER.z(x))<RIVER.half+2)continue;
@@ -565,21 +581,23 @@ async function trees(kit,R,slice=async()=>{}){
 }
 
 // ---------- sky, mountains and sun (only while outdoors) ----------
-function sky(group){
+// Uses the pre-created DirectionalLight `sun` from render.js so adding/removing outdoor regions
+// never changes the scene light count (which would invalidate every shader program).
+export function createSky(group,sun){
   const dome=new THREE.Mesh(new THREE.SphereGeometry(35,32,12,0,Math.PI*2,0,Math.PI*.56),new THREE.MeshBasicMaterial({color:0x9fc3e6,side:THREE.BackSide,fog:false,depthWrite:false,toneMapped:false}));
-  dome.name='Sky dome';dome.renderOrder=-2;dome.frustumCulled=false;
+  dome.name='Sky dome';dome.renderOrder=-2;dome.frustumCulled=false;dome.visible=false;
   const band=new THREE.Mesh(new THREE.CylinderGeometry(33,33,10,64,1,true),new THREE.MeshBasicMaterial({color:0xdfe7ee,alphaTest:.08,side:THREE.BackSide,fog:false,depthWrite:false,toneMapped:false}));
-  band.name='Mountain band';band.renderOrder=-1;band.frustumCulled=false;
-  const sun=new THREE.DirectionalLight(0xfff0d8,0);
-  sun.position.set(30,60,-20);sun.name='Sun';
-  group.add(dome,band,sun,sun.target);
+  band.name='Mountain band';band.renderOrder=-1;band.frustumCulled=false;band.visible=false;
+  group.add(dome,band);
   let base=null;
-  const update=(player,camera,scene,textures)=>{
+  function bind(textures){
+    const sk=textures.get('sky-clouds')?.map,mt=textures.get('mountain-range')?.map;
+    if(sk){const m=cloneTexture(sk);m.repeat.set(5,2);dome.material.map=m;dome.material.color.set(0xffffff);dome.material.needsUpdate=true;}
+    if(mt){const m=cloneTexture(mt);m.repeat.set(3,1);band.material.map=m;band.material.alphaMap=m;band.material.needsUpdate=true;}
+  }
+  function update(player,camera,scene){
     if(!base){
       base={fog:scene.fog.color.clone(),density:scene.fog.density,bg:scene.background.clone()};
-      const sk=textures.get('sky-clouds')?.map,mt=textures.get('mountain-range')?.map;
-      if(sk){const m=sk.clone();m.repeat.set(5,2);dome.material.map=m;dome.material.color.set(0xffffff);dome.material.needsUpdate=true;}
-      if(mt){const m=mt.clone();m.repeat.set(3,1);band.material.map=m;band.material.alphaMap=m;band.material.needsUpdate=true;}
     }
     const outside=player.x>-70&&player.x<140?smoothstep(INCLINE.z2-2.5,INCLINE.z2+2,player.z):0;
     dome.visible=band.visible=outside>0;
@@ -594,6 +612,15 @@ function sky(group){
     scene.fog.density=base.density+(.0082-base.density)*outside;
     scene.background.copy(base.bg).lerp(SKY,outside);
     return outside;
-  };
-  return update;
+  }
+  function reset(scene){
+    dome.visible=band.visible=false;
+    sun.intensity=0;
+    if(base){
+      scene.fog.color.copy(base.fog);
+      scene.fog.density=base.density;
+      scene.background.copy(base.bg);
+    }
+  }
+  return {bind,update,reset};
 }

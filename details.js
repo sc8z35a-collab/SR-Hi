@@ -34,16 +34,25 @@ function cropped(w,h,u0,u1,v0,v1){
 const blob=(kit,material,pos,scale,seed,meters=.8)=>kit.add(planarUV(lumpy(new THREE.IcosahedronGeometry(1,2),.3,2.2,seed),meters),material,{pos,scale});
 
 // ================= underground =================
-export function buildUndergroundDetails(kit){
+export async function buildCavernDetails(kit,slice=async()=>{}){
   const R=rng(57);
-  ventilation(kit);
-  gasRack(kit);
-  scaffold(kit,R);
-  toolBoard(kit);
-  safetyShelf(kit);
-  lampenflora(kit,R);
-  pebbleShore(kit);
-  quarters(kit);
+  ventilation(kit);await slice();
+  gasRack(kit);await slice();
+  scaffold(kit,R);await slice();
+  toolBoard(kit);await slice();
+  safetyShelf(kit);await slice();
+  lampenflora(kit,R);await slice();
+}
+export async function buildLakeDetails(kit,slice=async()=>{}){
+  pebbleShore(kit);await slice();
+}
+export async function buildQuartersDetails(kit,slice=async()=>{}){
+  quarters(kit);await slice();
+}
+export async function buildUndergroundDetails(kit,slice=async()=>{}){
+  await buildCavernDetails(kit,slice);
+  await buildLakeDetails(kit,slice);
+  await buildQuartersDetails(kit,slice);
 }
 
 function ventilation(kit){
@@ -199,13 +208,20 @@ export function serverFront(kit,x,y,z){
 }
 
 // ================= surface and outdoors =================
-export function buildOutdoorDetails(kit){
+export async function buildYardDetails(kit,slice=async()=>{}){
   const R=rng(58);
-  yard(kit,R);
-  plaza(kit,R);
-  village(kit,R);
-  riverbank(kit,R);
-  plateau(kit,R);
+  yard(kit,R);await slice();
+}
+export async function buildOutsideDetails(kit,slice=async()=>{}){
+  const R=rng(59);
+  plaza(kit,R);await slice();
+  village(kit,R);await slice();
+  riverbank(kit,R);await slice();
+  plateau(kit,R);await slice();
+}
+export async function buildOutdoorDetails(kit,slice=async()=>{}){
+  await buildYardDetails(kit,slice);
+  await buildOutsideDetails(kit,slice);
 }
 
 function yard(kit,R){

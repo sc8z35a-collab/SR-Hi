@@ -30,7 +30,8 @@ let resolution;
 const inspected=readInspected();
 const doors=makeDoors();
 const extensionDoor=doors.find(door=>door.room===ACCESS);
-let loadingExtension=false;
+const cavernDoor=doors.find(door=>door.room.code==='12');
+let loadingRegion=false;
 const player={...START,roll:0,bob:0,distance:0,vx:0,vz:0};
 const view={yaw:START.yaw,pitch:START.pitch};
 const move={id:null,x:0,y:0,startX:0,startY:0};
@@ -155,8 +156,8 @@ async function startWalk(){
       const progress=fraction=>{
         el('start-label').textContent='3Dデータを読み込み中 '+Math.min(100,Math.round(fraction*100))+'%';
       };
-      engine=await loadWalkthrough(canvas,doors,progress);
-      if(player.z>=ACCESS.z||extensionDoor.open)await engine.loadExpansion(progress,{urgent:50});
+      engine=await loadWalkthrough(canvas,doors,progress,{quality});
+      if(player.z>=ACCESS.z||extensionDoor.open)await engine.ensureAt(player.x,player.z,{progress,urgent:45});
     }
     if(!engine.available())throw new Error('WebGL context lost while loading');
     if(walkRequested)enterWalk();
@@ -170,9 +171,9 @@ async function startWalk(){
   }
 }
 /**
- * Load the wing and everything beyond it in the background while the player explores the
- * corridor, a little each frame (see render.js), so the door opens without a pause. If it fails
- * the door loads it again when pressed.
+ * Load only the next adjacent wing in the background while the player explores the corridor,
+ * strictly paced so frames stay smooth (see render.js). Further zones stream automatically
+ * only as the player approaches them.
  */
 function preloadExpansion(){
   const renderer=engine;
@@ -180,10 +181,10 @@ function preloadExpansion(){
   setTimeout(()=>{
     if(renderer!==engine||renderer.hasExpansion())return;
     // keep the door button's progress current while the player stands at the door
-    renderer.loadExpansion(()=>{if(activeAction===extensionDoor&&!loadingExtension)setAction(extensionDoor);})
+    renderer.loadExpansion(()=>{if(activeAction===extensionDoor&&!loadingRegion)setAction(extensionDoor);})
       .catch(error=>console.warn('STRATA B4 expansion preload:',error))
-      .finally(()=>{if(activeAction===extensionDoor&&!loadingExtension)setAction(extensionDoor);});
-  },250);
+      .finally(()=>{if(activeAction===extensionDoor&&!loadingRegion)setAction(extensionDoor);});
+  },600);
 }
 function recoverWalk(error){
   console.warn('STRATA B4 3D renderer:',error);
@@ -310,12 +311,18 @@ function updateZone(room){
   el('room-code').textContent=/^\d+$/.test(room.code)?'ZONE '+room.code:room.code;
   el('room-name').textContent=room.name;
 }
+function gatedRegionFor(action){
+  if(action===extensionDoor)return {name:'wing',title:'増設棟'};
+  if(action===cavernDoor)return {name:'cavern',title:'地底空洞'};
+  return null;
+}
 function setAction(action){
   activeAction=action;
-  const pending=action===extensionDoor&&loadingExtension;
-  const percent=Math.round((engine?.expansionProgress()??0)*100)+'%';
-  const preparing=action===extensionDoor&&engine&&!engine.hasExpansion();
-  const label=action?(action.kind==='terminal'?'端末を見る':action.open?'扉を閉める':pending?'増設棟を読み込み中 '+percent:preparing?'増設棟を開ける（準備中 '+percent+'）':action===extensionDoor?'増設棟を開ける':'扉を開ける'):'';
+  const gate=gatedRegionFor(action);
+  const pending=Boolean(gate)&&loadingRegion;
+  const percent=gate?Math.round((engine?.regionProgress(gate.name)??0)*100)+'%':'0%';
+  const preparing=Boolean(gate)&&engine&&!engine.hasRegion(gate.name);
+  const label=action?(action.kind==='terminal'?'端末を見る':action.open?'扉を閉める':pending?gate.title+'を読み込み中 '+percent:preparing?gate.title+'を開ける（準備中 '+percent+'）':action===extensionDoor?'増設棟を開ける':'扉を開ける'):'';
   interact.disabled=pending;
   if(label===lastPrompt)return;
   lastPrompt=label;
@@ -330,20 +337,21 @@ async function act(){
       showToast('扉から離れると閉められます');
       return;
     }
-    if(item===extensionDoor&&!engine.hasExpansion()){
-      if(loadingExtension)return;
-      loadingExtension=true;
+    const gate=gatedRegionFor(item);
+    if(gate&&!engine.hasRegion(gate.name)){
+      if(loadingRegion)return;
+      loadingRegion=true;
       setAction(item);
       const renderer=engine;
       try{
-        await renderer.loadExpansion(()=>{if(activeAction===item)setAction(item);},{urgent:30});
+        await renderer.loadRegion(gate.name,()=>{if(activeAction===item)setAction(item);},{urgent:30});
         if(renderer!==engine||mode!=='walk'||activeAction!==item)return;
       }catch(error){
-        console.warn('STRATA B4 expansion:',error);
-        showToast('増設棟を読み込めませんでした。扉から再試行できます。');
+        console.warn('STRATA B4 '+gate.name+':',error);
+        showToast(gate.title+'を読み込めませんでした。扉から再試行できます。');
         return;
       }finally{
-        loadingExtension=false;
+        loadingRegion=false;
         setAction(activeAction);
       }
     }

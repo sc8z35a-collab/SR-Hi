@@ -9,17 +9,23 @@ import {mergeGeometries} from './vendor/BufferGeometryUtils.js';
  * frame, after it has been drawn) once `budget.ms` of work has run since the last yield, so the
  * game keeps drawing smoothly while scenery is built in the background.
  */
-export function createSlicer(budget={ms:6}){
+export function createSlicer(budget={ms:3,urgent:false}){
   let started=performance.now();
   const yieldFrame=()=>new Promise(resolve=>{
-    if(typeof requestAnimationFrame==='function'&&document.visibilityState!=='hidden')requestAnimationFrame(()=>setTimeout(resolve,0));
-    else setTimeout(resolve,0);
+    if(!budget.urgent&&typeof requestAnimationFrame==='function'&&document.visibilityState!=='hidden'){
+      requestAnimationFrame(()=>setTimeout(resolve,0));
+    }else{
+      setTimeout(resolve,0);
+    }
   });
-  return async function slice(force=false){
+  async function slice(force=false){
     if(!force&&performance.now()-started<budget.ms)return;
     await yieldFrame();
     started=performance.now();
-  };
+  }
+  slice.yieldFrame=yieldFrame;
+  slice.reset=()=>{started=performance.now();};
+  return slice;
 }
 
 export const rng=(seed)=>()=>{
@@ -115,42 +121,107 @@ const PLAIN={
   'rail-steel':['rail-steel',{color:0x55595c,roughness:.4,metalness:.85}],
   'vending-red':['vending-body',{color:0xa8222c,roughness:.35,metalness:.3}],
 };
+// Shared plain-material presets so every independently-streamed region gets identical lights/wires
+// regardless of which region was built first.
+const PLAIN_PRESETS={
+  'lamp-warm':{color:0xfff1d6,emissive:0xffe2b0,intensity:2.4,metalness:0},
+  'lamp-amber':{color:0xffcf8a,emissive:0xffc070,intensity:2.2,metalness:0},
+  'lamp-cool':{color:0xf2f6ff,emissive:0xeef4ff,intensity:2.0,metalness:0},
+  'lamp-neutral':{color:0xf4f1ea,emissive:0xfff6e8,intensity:1.9,metalness:0},
+  'fire':{color:0xff7a2a,emissive:0xff6a1a,intensity:2.6,metalness:0},
+  'wire':{color:0x111315,roughness:.5,metalness:.3},
+};
+const _mat=new THREE.Matrix4(),_quat=new THREE.Quaternion(),_euler=new THREE.Euler();
+const _pos=new THREE.Vector3(),_scl=new THREE.Vector3();
+
+function geometryCenterXZ(geo){
+  const p=geo.attributes.position;
+  let minX=Infinity,maxX=-Infinity,minZ=Infinity,maxZ=-Infinity;
+  for(let i=0;i<p.count;i++){
+    const x=p.getX(i),z=p.getZ(i);
+    if(x<minX)minX=x;if(x>maxX)maxX=x;
+    if(z<minZ)minZ=z;if(z>maxZ)maxZ=z;
+  }
+  return [(minX+maxX)/2,(minZ+maxZ)/2];
+}
+
 export class Kit{
-  constructor(textures){
+  /**
+   * `textures` can be either a Map of loaded textures (immediate mode) or the manifest's
+   * `textures` metadata object (two-phase mode: build geometry first, collect `requestedIds`,
+   * then call `bindTextures(loaded)` once only those textures have been fetched).
+   * `cellSize > 0` partitions merged geometry into spatial grid cells for tighter culling.
+   */
+  constructor(textures,{cellSize=0}={}){
     this.textures=textures;
+    this.isLoadedMap=textures instanceof Map;
+    this.cellSize=cellSize;
     this.materials=new Map();
     this.parts=new Map();
+    this.cells=new Map();
+    this.requestedIds=new Set();
+    this.pendingTextures=[];
     this.after=[];
+  }
+  /** Record an additional texture id needed by this region (e.g. sky dome). */
+  need(id){
+    if(id)this.requestedIds.add(id);
   }
   /** Material from a generated texture id; `variant` makes a separate instance with overrides. */
   tex(id,opts={}){
     const key=id+(opts.variant?':'+opts.variant:'');
     if(this.materials.has(key))return this.materials.get(key);
-    const t=this.textures.get(id);
+    const t=this.isLoadedMap?this.textures.get(id):this.textures?.[id];
     if(!t&&PLAIN[id])return this.plain(...PLAIN[id]);
+    const hasMap=this.isLoadedMap&&Boolean(t);
     const m=new THREE.MeshStandardMaterial({
       name:'Generated '+key,
-      color:t?0xffffff:(opts.fallback??0x8a8f92),
-      map:t?.map??null,
-      normalMap:t?.normalMap??null,
+      color:hasMap?0xffffff:(opts.fallback??0x8a8f92),
+      map:hasMap?(t.map??null):null,
+      normalMap:hasMap?(t.normalMap??null):null,
       roughness:opts.roughness??t?.roughness??.8,
       metalness:opts.metalness??t?.metalness??0,
       side:opts.side??THREE.FrontSide,
     });
+    m.userData.textureId=id;
     const glow=opts.emissive??t?.emissive;
     if(glow){
       m.emissive.set(opts.emissiveColor??0xffffff);
-      m.emissiveMap=t?.map??null;
+      if(hasMap)m.emissiveMap=t.map??null;
       m.emissiveIntensity=glow;
     }
-    if(opts.alpha&&t){m.alphaMap=t.map;m.alphaTest=opts.alpha;}
+    if(opts.alpha&&hasMap){m.alphaMap=t.map;m.alphaTest=opts.alpha;}
     if(opts.color)m.color.set(opts.color);
     this.materials.set(key,m);
+    if(!this.isLoadedMap&&t){
+      this.requestedIds.add(id);
+      this.pendingTextures.push({material:m,id,opts,entry:t});
+    }
     return m;
   }
+  /** Attach downloaded textures to materials created in two-phase mode. */
+  bindTextures(loaded){
+    for(const {material:m,id,opts,entry} of this.pendingTextures){
+      const t=loaded.get(id);
+      if(!t)continue;
+      m.map=t.map;
+      m.normalMap=t.normalMap??null;
+      if(!opts.color)m.color.set(0xffffff);
+      const glow=opts.emissive??entry?.emissive;
+      if(glow){
+        m.emissive.set(opts.emissiveColor??0xffffff);
+        m.emissiveMap=t.map;
+        m.emissiveIntensity=glow;
+      }
+      if(opts.alpha){m.alphaMap=t.map;m.alphaTest=opts.alpha;}
+      m.needsUpdate=true;
+    }
+    this.pendingTextures.length=0;
+  }
   /** Untextured material (lamps, dark steel). */
-  plain(name,{color=0x30353a,roughness=.55,metalness=.6,emissive=null,intensity=1}={}){
+  plain(name,opts){
     if(this.materials.has(name))return this.materials.get(name);
+    const {color=0x30353a,roughness=.55,metalness=.6,emissive=null,intensity=1}=opts??PLAIN_PRESETS[name]??{};
     const m=new THREE.MeshStandardMaterial({name:'Generated '+name,color,roughness,metalness});
     if(emissive!==null){m.emissive.set(emissive);m.emissiveIntensity=intensity;}
     this.materials.set(name,m);
@@ -164,14 +235,25 @@ export class Kit{
     for(const name of Object.keys(g.attributes))if(!KEEP.includes(name))g.deleteAttribute(name);
     if(!g.attributes.normal)g.computeVertexNormals();
     if(!g.attributes.uv)g.setAttribute('uv',new THREE.BufferAttribute(new Float32Array(g.attributes.position.count*2),2));
-    const m=new THREE.Matrix4();
-    const q=t.quat??new THREE.Quaternion().setFromEuler(new THREE.Euler(...(t.rot??[0,0,0]),t.rot?.[3]??'XYZ'));
-    const s=Array.isArray(t.scale)?t.scale:[t.scale??1,t.scale??1,t.scale??1];
-    m.compose(new THREE.Vector3(...(t.pos??[0,0,0])),q,new THREE.Vector3(...s));
-    g.applyMatrix4(m);
+    const q=t.quat??_quat.setFromEuler(_euler.set(...(t.rot??[0,0,0]),t.rot?.[3]??'XYZ'));
+    const p=t.pos??[0,0,0];
+    _pos.set(p[0],p[1],p[2]);
+    if(Array.isArray(t.scale))_scl.set(t.scale[0],t.scale[1],t.scale[2]);
+    else{const sv=t.scale??1;_scl.set(sv,sv,sv);}
+    _mat.compose(_pos,q,_scl);
+    g.applyMatrix4(_mat);
     if(t.world)planarUV(g,t.world,{swap:t.swap});
-    if(!this.parts.has(material))this.parts.set(material,[]);
-    this.parts.get(material).push(g);
+    if(this.cellSize>0){
+      const [cx,cz]=geometryCenterXZ(g);
+      const cellKey=Math.floor(cx/this.cellSize)+','+Math.floor(cz/this.cellSize);
+      let cell=this.cells.get(cellKey);
+      if(!cell){cell=new Map();this.cells.set(cellKey,cell);}
+      if(!cell.has(material))cell.set(material,[]);
+      cell.get(material).push(g);
+    }else{
+      if(!this.parts.has(material))this.parts.set(material,[]);
+      this.parts.get(material).push(g);
+    }
     return g;
   }
   /** A straight round member (pipe, post, rail) between two points. */
@@ -181,9 +263,34 @@ export class Kit{
   }
   /** Like build(), but yields between materials so a large merge does not stall a frame. */
   async buildAsync(group,prefix='Generated',slice=async()=>{}){
+    if(this.cellSize>0){
+      for(const [cellKey,cell] of [...this.cells]){
+        this.cells.delete(cellKey);
+        const holder=new THREE.Group();
+        holder.name=prefix+'_Cell_'+cellKey.replace(',','_');
+        holder.userData.spatialCell=true;
+        for(const [material,geos] of [...cell]){
+          cell.delete(material);
+          const merged=mergeGeometries(geos,false);
+          for(const g of geos)g.dispose();
+          if(merged){
+            merged.computeBoundingSphere();
+            merged.computeBoundingBox();
+            const mesh=new THREE.Mesh(merged,material);
+            mesh.name=holder.name+'_'+material.name.replace(/^Generated /,'').replace(/[^\w-]+/g,'_');
+            holder.add(mesh);
+            for(const fn of this.after)fn(mesh);
+          }
+          await slice();
+        }
+        if(holder.children.length)group.add(holder);
+      }
+      return;
+    }
     for(const [material,geos] of [...this.parts]){
       this.parts.delete(material);
       const merged=mergeGeometries(geos,false);
+      for(const g of geos)g.dispose();
       if(merged){
         merged.computeBoundingSphere();
         merged.computeBoundingBox();
@@ -199,8 +306,10 @@ export class Kit{
   build(group,prefix='Generated'){
     for(const [material,geos] of this.parts){
       const merged=mergeGeometries(geos,false);
+      for(const g of geos)g.dispose();
       if(!merged)continue;
       merged.computeBoundingSphere();
+      merged.computeBoundingBox();
       const mesh=new THREE.Mesh(merged,material);
       mesh.name=prefix+'_'+material.name.replace(/^Generated /,'').replace(/[^\w-]+/g,'_');
       group.add(mesh);

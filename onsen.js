@@ -13,14 +13,14 @@ const rock=(kit,material,pos,scale,seed,rot=0)=>kit.add(planarUV(lumpy(new THREE
 /** A horizontal plane facing up. */
 const flat=(w,d)=>new THREE.PlaneGeometry(w,d).rotateX(-Math.PI/2);
 
-export function buildOnsen(kit,group){
+export async function buildOnsen(kit,group,slice=async()=>{}){
   const R=rng(24);
-  shell(kit,group);
-  dressing(kit,group);
-  lounge(kit);
-  washArea(kit);
-  baths(kit,R);
-  grotto(kit,R);
+  shell(kit,group);await slice();
+  dressing(kit,group);await slice();
+  lounge(kit);await slice();
+  washArea(kit);await slice();
+  baths(kit,R);await slice();
+  grotto(kit,R);await slice();
   kiosk(kit,group,ONSEN_ROOM,[ONSEN_ROOM.terminal[0],0,ONSEN_ROOM.terminal[1]],0);
 }
 
